@@ -1,10 +1,14 @@
-gpu = False # make sure this matches in the other files
-from SpectralAdvectionDiffusion import get_x_deriv,get_y_deriv,get_z_deriv
+gpu = True # make sure this matches in the other files
+from SpectralAdvectionDiffusion import get_x_deriv,get_y_deriv,get_z_deriv,g_block_diag
 if gpu:
     print('using gpu')
     import cupy as np
     from cupy.linalg import norm
+    from cupy.linalg import pinv
     from cupyx.scipy.special import k1
+    from cupyx.scipy import sparse
+    from cupyx.scipy.sparse.linalg import splu
+    from cupyx.scipy.spatial import KDTree
     def njit(fastmath=0):
         def decorator(func):
             def wrapper(*args, **kwargs):
@@ -15,13 +19,33 @@ else:
     print('not using gpu')
     import numpy as np
     from numpy.linalg import norm
+    from numpy.linalg import pinv
     from scipy.special import k1
+    from scipy import sparse
+    from scipy.sparse.linalg import splu
+    from scipy.spatial import KDTree
     from numba import njit
+import sys
 
 pi = np.pi
+norm = np.linalg.norm
+fft = np.fft.fft
+ifft = np.fft.ifft
 
-def get_tdesign_points(n):
+def rotate(x,a):
+    # rotate about the z-axis
+    # assume x is n-by-3
+    R = np.array([
+        [np.cos(a), -np.sin(a), 0*a],
+        [np.sin(a), np.cos(a), 0*a],
+        [0*a,0*a,0*a+1]
+    ])
+    return np.transpose(R @ np.transpose(x))
+
+def get_tdesign_points(n,dth = 0):
     pts = np.load(f'./data/points/{n}_tsphere.npy')
+    if dth:
+        pts = rotate(pts,dth)
     return pts
 
 def get_circle_pts(n,r,dth):
@@ -61,7 +85,7 @@ def get_cylinder_pts(n,h,r):
     pts = pts + np.array([0*dh,0*dh,dh/2])
     return pts
 
-def get_silo_pts(n1,n2,h,r,x0):
+def get_silo_pts(n1,n2,h,r,x0,dth = 0):
     '''
     n1: num of pts in cylinder part
     n2: num of pts in hemisphere part
@@ -75,11 +99,41 @@ def get_silo_pts(n1,n2,h,r,x0):
     pts2 = sph_pts[idxs]
     pts2 = pts2*r + np.array([h*0,h*0,h])
     pts = np.vstack([pts1,pts2])
+    if dth:
+        pts = rotate(pts,dth)
     pts = pts+x0
+    
     return pts
     
 def solve_ols(M,y):
     return np.linalg.lstsq(M,y)[0]
+
+invphi = (np.sqrt(5) - 1) / 2  # 1 / phi
+def gss(f, a, b, tolerance=1e-5):
+    """
+    https://en.wikipedia.org/wiki/Golden-section_search
+
+    Golden-section search
+    to find the minimum of f on [a,b]
+
+    * f: a strictly unimodal function on [a,b]
+
+    Example:
+    >>> def f(x): return (x - 2) ** 2
+    >>> x = gss(f, 1, 5)
+    >>> print(f"{x:.5f}")
+    2.00000
+
+    """
+    while b - a > tolerance:
+        c = b - (b - a) * invphi
+        d = a + (b - a) * invphi
+        if f(c) < f(d):
+            b = d
+        else:  # f(c) > f(d) to find the maximum
+            a = c
+
+    return (b + a) / 2
     
 def gradG_wind(x,xj):
     # should take a vector of points to evaluate (x) and a vector of source points (xj) and return 3 matrices: dGdx, dGdy, dGdz.
@@ -140,6 +194,14 @@ def get_normal_arr(x, shape_params):
 
     return normals
 
+def sparsify_matrix(a, thresh):
+    ar = a.ravel()
+    ar_abs = np.abs(ar)
+    ar[ar_abs<=thresh] = 0
+    a = ar.reshape(np.shape(a))
+    return sparse.csc_matrix(a)
+    # return a
+
 def get_G_conc_mat(x,xj,ksq):
     k = np.sqrt(ksq)
     diffs = x[:, np.newaxis, :] - xj[np.newaxis, :, :] # diffs_inm = x_im - xj_nm
@@ -155,59 +217,181 @@ def get_G_conc_mat(x,xj,ksq):
 
     return np.exp(-k*R)/R + np.exp(-k*R_mirr)/R_mirr
 
-def get_G_int_mat(x, xj, sigma):
-    diffs = x[:, np.newaxis, :] - xj[np.newaxis, :, :]
-    Rsq = (diffs**2).sum(axis=2)
-    Rsq[Rsq==0]=1
-    return np.exp(-Rsq / (2*sigma**2))
+def get_dGdn_conc_mat(x,xj,ksq,normals):
+    dGdx, dGdy, dGdz = gradG_conc(x,xj,np.sqrt(ksq))
+    nx = dGdx * normals[:,0][:,np.newaxis]
+    ny = dGdy * normals[:,1][:,np.newaxis]
+    nz = dGdz * normals[:,2][:,np.newaxis]
+    return dGdx*nx + dGdy*ny + dGdz*nz
 
-def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_points, source_points, source_points_int):
+def get_G_int_mat(x, xj, sigma, interior_extension_function, use_deriv_for_int):
+    if interior_extension_function[0]=='gaussian':
+        if len(xj)>0:
+            diffs = x[:, np.newaxis, :] - xj[np.newaxis, :, :]
+            Rsq = (diffs**2).sum(axis=2)
+            Rsq[Rsq==0]=1
+            return np.exp(-Rsq / (2*sigma**2))
+        else:
+            return 0
+    elif interior_extension_function[0] == 'biharmonic':
+        diffs = x[:, np.newaxis, :] - xj[np.newaxis, :, :]
+        R = np.sqrt((diffs**2).sum(axis=2))
+        R[R==0]=1
+        if use_deriv_for_int:
+            M_int_x = diffs[:,:,0]/R
+            M_int_y = diffs[:,:,1]/R
+            M_int_z = diffs[:,:,2]/R
+            M_int = np.vstack([R, M_int_x, M_int_y, M_int_z])
+            return M_int
+        else:
+            return R
+
+
+def zero_interior(C, mask):
+    dim = np.shape(C)
+    c_ravel = np.ravel(C)
+    c_ravel = c_ravel*(~mask)
+    return np.reshape(c_ravel, dim)
+
+def get_ABL_wind(pts, z0, z_msr, uinf):
+    # return inlet wind velocity in x,y direction based on height for a set of points.
+    z = pts[:,2]
+    ux = uinf[0]*np.log((z+z0)/z0)/np.log((z_msr+z0)/z0)
+    uy = uinf[1]*np.log((z+z0)/z0)/np.log((z_msr+z0)/z0)
+    return ux,uy
+
+def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_points, source_points, source_points_int, z0, z_msr, obstacle, interpolate_wind_from_data, wind_data_points, wind_data_values):
     # by default grid_pts is 2-by-N
     Nx = len(xx)
     Ny = len(yy)
     Nz = len(zz)
+    dim = (Ny,Nz,Nx)
 
-    dGdx_mat_surface, dGdy_mat_surface, dGdz_mat_surface = gradG_wind(surface_points, source_points)
+    if interpolate_wind_from_data: # linear interpolation (with weighted means)
+        tr = KDTree(wind_data_points)
+        dists, npi = tr.query(grid_pts,k=interpolate_wind_from_data) # npi means "nearest points indices"
+        weights = dists.sum(axis=1)[:,np.newaxis] - dists # get weights for linear interpolation
+        weights = weights / weights.sum(axis=1)[:,np.newaxis] # weights should add to 1
+        Ux = ((wind_data_values[npi, 0]*weights).sum(axis=1)*(~interior_mask)).reshape(dim)
+        Uy = ((wind_data_values[npi, 1]*weights).sum(axis=1)*(~interior_mask)).reshape(dim)
+        Uz = ((wind_data_values[npi, 2]*weights).sum(axis=1)*(~interior_mask)).reshape(dim)
+        alpha = 0
 
-    normal_arr = get_normal_arr(surface_points, shape_params)
-    normal_arr_x = normal_arr[:,0]
-    normal_arr_y = normal_arr[:,1]
-    normal_arr_z = normal_arr[:,2]
-    normal_mat_x = np.repeat(normal_arr_x,len(source_points)).reshape(np.shape(dGdx_mat_surface))
-    normal_mat_y = np.repeat(normal_arr_y,len(source_points)).reshape(np.shape(dGdx_mat_surface))
-    normal_mat_z = np.repeat(normal_arr_z,len(source_points)).reshape(np.shape(dGdx_mat_surface))
-    M = dGdx_mat_surface * normal_mat_x + dGdy_mat_surface * normal_mat_y + dGdz_mat_surface * normal_mat_z
+        # now we got wind on the exterior, but we need to extend to interior.
+        # first, get wind data on the surface points
+        dists_surface, npi_surface = tr.query(surface_points,k=interpolate_wind_from_data) # consider changing the value for k when interpolating to surface points.
+        # weights_surface = dists_surface.sum(axis=1)[:,np.newaxis] - dists_surface # get weights for linear interpolation
+        weights_surface = np.ones(np.shape(dists_surface))
+        weights_surface = weights_surface / weights_surface.sum(axis=1)[:,np.newaxis]
+        y_int1 = (wind_data_values[npi_surface, 0]*weights_surface).sum(axis=1)
+        y_int2 = (wind_data_values[npi_surface, 0]*weights_surface).sum(axis=1)
+        y_int3 = (wind_data_values[npi_surface, 0]*weights_surface).sum(axis=1)
 
-    y = -uinf[0] * normal_arr_x - uinf[1] * normal_arr_y # remember uinf[2] = 0
-    alpha = solve_ols(M,y)
+        # interior wind is solved with the same formula we usually use.
+        M_int1,M_int2,M_int3 = gradG_wind(surface_points, source_points_int)
+        alpha_int_x = solve_ols(M_int1,y_int1)
+        alpha_int_y = solve_ols(M_int2,y_int2)
+        alpha_int_z = solve_ols(M_int3,y_int3)
+        dGdx_mat_int, dGdy_mat_int, dGdz_mat_int = gradG_wind(grid_pts, source_points_int)
+        Ux_int = np.reshape((dGdx_mat_int @ alpha_int_x)*(interior_mask), (Ny,Nz,Nx))
+        Uy_int = np.reshape((dGdy_mat_int @ alpha_int_y)*(interior_mask), (Ny,Nz,Nx))
+        Uz_int = np.reshape((dGdz_mat_int @ alpha_int_z)*(interior_mask), (Ny,Nz,Nx))
 
-    M_int1,M_int2,M_int3 = gradG_wind(surface_points, source_points_int)
+        Ux = Ux + Ux_int
+        Uy = Uy + Uy_int
+        Uz = Uz + Uz_int
 
-    y_int1 = dGdx_mat_surface @ alpha + uinf[0]
-    y_int2 = dGdy_mat_surface @ alpha + uinf[1]
-    y_int3 = dGdz_mat_surface @ alpha
+    else:
+        if z0==0:
+            uinf_grid_x = np.zeros(len(grid_pts))+uinf[0]
+            uinf_grid_y = np.zeros(len(grid_pts))+uinf[1]
+        else:
+            uinf_grid_x, uinf_grid_y = get_ABL_wind(grid_pts, z0, z_msr, uinf)
+        uinf_grid_z = np.zeros(len(grid_pts))
 
-    alpha_int_x = solve_ols(M_int1,y_int1)
-    alpha_int_y = solve_ols(M_int2,y_int2)
-    alpha_int_z = solve_ols(M_int3,y_int3)
+        if obstacle:
 
-    dGdx_mat,dGdy_mat,dGdz_mat = gradG_wind(grid_pts, source_points)
-    Ux = np.reshape((dGdx_mat @ alpha + uinf[0])*(~interior_mask), (Ny,Nz,Nx))
-    Uy = np.reshape((dGdy_mat @ alpha + uinf[1])*(~interior_mask), (Ny,Nz,Nx))
-    Uz = np.reshape((dGdz_mat @ alpha)*(~interior_mask), (Ny,Nz,Nx))
+            dGdx_mat_surface, dGdy_mat_surface, dGdz_mat_surface = gradG_wind(surface_points, source_points)
 
-    dGdx_mat_int, dGdy_mat_int, dGdz_mat_int = gradG_wind(grid_pts, source_points_int)
+            normal_arr = get_normal_arr(surface_points, shape_params)
+            normal_arr_x = normal_arr[:,0]
+            normal_arr_y = normal_arr[:,1]
+            normal_arr_z = normal_arr[:,2]
+            normal_mat_x = np.repeat(normal_arr_x,len(source_points)).reshape(np.shape(dGdx_mat_surface))
+            normal_mat_y = np.repeat(normal_arr_y,len(source_points)).reshape(np.shape(dGdx_mat_surface))
+            normal_mat_z = np.repeat(normal_arr_z,len(source_points)).reshape(np.shape(dGdx_mat_surface))
+            M = dGdx_mat_surface * normal_mat_x + dGdy_mat_surface * normal_mat_y + dGdz_mat_surface * normal_mat_z
 
-    Ux_int = np.reshape((dGdx_mat_int @ alpha_int_x)*(interior_mask), (Ny,Nz,Nx))
-    Uy_int = np.reshape((dGdy_mat_int @ alpha_int_y)*(interior_mask), (Ny,Nz,Nx))
-    Uz_int = np.reshape((dGdz_mat_int @ alpha_int_z)*(interior_mask), (Ny,Nz,Nx))
+            # y = -uinf[0] * normal_arr_x - uinf[1] * normal_arr_y # remember uinf[2] = 0
+            if z0 == 0:
+                uinf_surface_x = np.zeros(len(surface_points))+uinf[0]
+                uinf_surface_y = np.zeros(len(surface_points))+uinf[1]
+            else:
+                uinf_surface_x,uinf_surface_y = get_ABL_wind(surface_points, z0, z_msr, uinf)
 
-    Ux = Ux + Ux_int
-    Uy = Uy + Uy_int
-    Uz = Uz + Uz_int
+            y = -uinf_surface_x * normal_arr_x - uinf_surface_y * normal_arr_y
+            alpha = solve_ols(M,y)
+            dGdx_mat,dGdy_mat,dGdz_mat = gradG_wind(grid_pts, source_points)
+            Ux = np.reshape((dGdx_mat @ alpha + uinf_grid_x)*(~interior_mask), (Ny,Nz,Nx))
+            Uy = np.reshape((dGdy_mat @ alpha + uinf_grid_y)*(~interior_mask), (Ny,Nz,Nx))
+            Uz = np.reshape((dGdz_mat @ alpha + uinf_grid_z)*(~interior_mask), (Ny,Nz,Nx))
+
+            if len(source_points_int) > 0:
+                M_int1,M_int2,M_int3 = gradG_wind(surface_points, source_points_int)
+
+                y_int1 = dGdx_mat_surface @ alpha + uinf_surface_x # this is u(x) on the surface
+                y_int2 = dGdy_mat_surface @ alpha + uinf_surface_y # this is u(y) on the surface
+                y_int3 = dGdz_mat_surface @ alpha # this is u(z) on the surface
+
+                alpha_int_x = solve_ols(M_int1,y_int1)
+                alpha_int_y = solve_ols(M_int2,y_int2)
+                alpha_int_z = solve_ols(M_int3,y_int3)
+
+                dGdx_mat_int, dGdy_mat_int, dGdz_mat_int = gradG_wind(grid_pts, source_points_int)
+
+                Ux_int = np.reshape((dGdx_mat_int @ alpha_int_x)*(interior_mask), (Ny,Nz,Nx))
+                Uy_int = np.reshape((dGdy_mat_int @ alpha_int_y)*(interior_mask), (Ny,Nz,Nx))
+                Uz_int = np.reshape((dGdz_mat_int @ alpha_int_z)*(interior_mask), (Ny,Nz,Nx))
+
+                Ux = Ux + Ux_int
+                Uy = Uy + Uy_int
+                Uz = Uz + Uz_int
+        else:
+            Ux = np.reshape(uinf_grid_x, (Ny,Nz,Nx))
+            Uy = np.reshape(uinf_grid_y, (Ny,Nz,Nx))
+            Uz = np.reshape(uinf_grid_z, (Ny,Nz,Nx))
+            alpha = 0
+    return Ux, Uy, Uz, alpha
+
+def get_potential_flow_sphere(pts, shape_params, uinf, interior_mask):
+    # potential flow around a sphere.
+    if shape_params[-1] != 0 or shape_params[2] !=0 or norm(uinf) != uinf[0]:
+        print(f'ERROR: advection-only problem only supported for hemispherical obstacle, with wind in the x direction.')
+        return
+
+    u = uinf[0]
+    x0 = shape_params[:3]
+    a = shape_params[3]
+    x = pts[:,0] - shape_params[0]
+    y = pts[:,1] - shape_params[1]
+    z = pts[:,2] - shape_params[2]
+
+    r = np.sqrt(((pts - x0)**2).sum(axis=1))
+    r[r<a] = 1
+
+    Ux = u + (a**3)*(u/2)*((r**2 - 3*x**2)/r**5)
+    Uy = (a**3)*(u/2)*((-3*x*y)/r**5)
+    Uz = (a**3)*(u)*((-3*x*z)/r**5)
+
+    # Ux = x
+    # Uy = y
+    # Uz = z
+    Ux = Ux*(~interior_mask)
+    Uy = Uy*(~interior_mask)
+    Uz = Uz*(~interior_mask)
     return Ux, Uy, Uz
 
-def precompute_mfs_matrices(source_points, source_points_int, surface_points, sigma, alphasq, shape_params):
+def precompute_mfs_matrices(source_points, surface_points, alphasq, shape_params):
     Ns_conc = len(source_points)
 
     dGdx_mat_surface, dGdy_mat_surface, dGdz_mat_surface = gradG_conc(surface_points, source_points, np.sqrt(alphasq))
@@ -220,9 +404,55 @@ def precompute_mfs_matrices(source_points, source_points_int, surface_points, si
     normal_mat_z = np.repeat(normal_arr_z,Ns_conc).reshape(np.shape(dGdx_mat_surface))
     M = dGdx_mat_surface * normal_mat_x + dGdy_mat_surface * normal_mat_y + dGdz_mat_surface * normal_mat_z
 
-    M_int = get_G_int_mat(surface_points,source_points_int,sigma)
+    return(M)
+
+def precompute_mfs_matrices2(source_points, source_points_int, surface_points, sigma, alphasq, shape_params,
+                             D, G_mat_surface, Ux_mat_surface, Uy_mat_surface, Uz_mat_surface):
+    # this one uses the full term for flux J(C), including wind field.
+    Ns_conc = len(source_points)
+
+    dGdx_mat_surface, dGdy_mat_surface, dGdz_mat_surface = gradG_conc(surface_points, source_points, np.sqrt(alphasq))
+    normal_arr = get_normal_arr(surface_points, shape_params)
+    normal_arr_x = normal_arr[:,0]
+    normal_arr_y = normal_arr[:,1]
+    normal_arr_z = normal_arr[:,2]
+    normal_mat_x = np.repeat(normal_arr_x,Ns_conc).reshape(np.shape(dGdx_mat_surface))
+    normal_mat_y = np.repeat(normal_arr_y,Ns_conc).reshape(np.shape(dGdx_mat_surface))
+    normal_mat_z = np.repeat(normal_arr_z,Ns_conc).reshape(np.shape(dGdx_mat_surface))
+    M_diffusion = D*(dGdx_mat_surface * normal_mat_x + dGdy_mat_surface * normal_mat_y + dGdz_mat_surface * normal_mat_z)
+
+    M_wind = -G_mat_surface*(Ux_mat_surface * normal_mat_x + Uy_mat_surface * normal_mat_y + Uz_mat_surface * normal_mat_z)
+    M = M_diffusion + M_wind
+
+    if len(source_points_int) > 0:
+        M_int = get_G_int_mat(surface_points,source_points_int,sigma)
+    else:
+        M_int = None
 
     return(M, M_int)
+
+def getmfsy(Cp,ik,il,Dcheb,nnv,AtA_invAt,normals,Ux_surface,Uy_surface,Uz_surface):
+    dCdx = np.real(get_x_deriv(Cp,ik))
+    dCdy = np.real(get_y_deriv(Cp,il))
+    dCdz = np.real(get_z_deriv(Cp, Dcheb))
+    dCdx_interpolated = triquad_interp(dCdx,nnv,AtA_invAt)
+    dCdy_interpolated = triquad_interp(dCdy,nnv,AtA_invAt)
+    dCdz_interpolated = triquad_interp(dCdz,nnv,AtA_invAt)
+    C_interpolated = triquad_interp(Cp,nnv,AtA_invAt)
+
+    y_diff = -dCdx_interpolated*normals[:,0] - dCdy_interpolated*normals[:,1] - dCdz_interpolated*normals[:,2]
+
+    y_wind = C_interpolated*(Ux_surface*normals[:,0] + Uy_surface*normals[:,1] + Uz_surface*normals[:,2])
+    # if norm(Uz_surface)==0:
+    #     print(f'naive ||y_diff||: {norm(y_diff)}')
+    #     print(f'naive ||y_wind||: {norm(y_wind)}')
+    # if norm(Uz_surface)>0:
+    #     print(f'non naive ||y_diff||: {norm(y_diff)}')
+    #     print(f'non naive ||y_wind||: {norm(y_wind)}')
+
+    y = y_diff + y_wind
+
+    return y
 
 def is_interior_vec(grid_pts, params):
     shape = params[-1]
@@ -248,18 +478,18 @@ def in_Ch_support_vec(pts, params, lambdasq, cutoff, interior_mask):
         mask = interior_mask | (dists > r + cutoff/np.sqrt(lambdasq))
         return ~mask
 
-def get_27_nearest_vec(surface_points,grid_pts,interior_mask,Nx,Nz):
+def get_27_nearest_vec(surface_points,grid_pts,interior_mask,Nx,Nz,n):
     # surface_pts in (Ns,3), grid_pts in (N,3)
-    # actually takes 27 nearest
+    # actually takes n nearest (n = 8 or 27)
     # returns Ns-by-27-by-3 grid, the dimensions are y_idx,z_idx,x_idx.
     sq = surface_points[:, np.newaxis, :] - grid_pts[np.newaxis, :, :]  # (Ns, N, 3)
     dists = np.sqrt((sq ** 2).sum(axis=2))                               # (Ns, N)
     large = np.finfo(np.float64).max / 2
     mask = interior_mask[np.newaxis, :] | (dists == 0.0)   # (Ns, N)
     dists = np.where(mask, large, dists) # set masked values to large.
-    order = np.argsort(dists, axis=1)[:, :27]               # (Ns, 27)
+    order = np.argsort(dists, axis=1)[:, :n]               # (Ns, 27)
 
-    # ── Convert flat indices back to (z_idx, x_idx) pairs ─────────────────
+    # ── Convert flat indices back to (y_idx,z_idx,x_idx) pairs ─────────────────
     x_indices = order % Nx
     y_indices = order // (Nx*Nz)
     z_indices = (order // Nx) % Nz
@@ -270,11 +500,14 @@ def get_27_nearest_vec(surface_points,grid_pts,interior_mask,Nx,Nz):
 def triquad_interp(C,nnv,AtA_invAt):
     # nnv should be Ns-by-27-by-3.
     # it has [y-coord,z-coord,x-coord]
+    # should work for quadratic and linear interpolation
     Ns = len(nnv)
+    ncols = len(AtA_invAt[0])
+    nterms = ncols // Ns
     big_y = C[nnv[:,:,0], nnv[:,:,1], nnv[:,:,2]].reshape((-1))
 
     beta = AtA_invAt @ big_y
-    f = beta[np.arange(Ns)*27]
+    f = beta[np.arange(Ns)*nterms]
 
     return f
 
@@ -284,11 +517,12 @@ def get_Ch(
         ik,il,Dcheb,
         nnv,AtA_invAt,
         shape_params,normals,
-        MtMinvMt,MinttMintinvMintt,
-        Ch_support_mask, interior_mask,
-        G_mat_surface, G_mat, G_mat_int,
-        evaluate=False, M=None, M_eval=None, eval_pts=None, nnv_eval=None, AtA_invAt_eval=None,
+        MtMinvMt,
+        interior_mask,
+        G_mat,
+        evaluate, M, M_eval, eval_pts, nnv_eval, AtA_invAt_eval,
            ):
+    # here, only calculate Ch on the exterior. Add Ch_int later.
     
     dim = (len(Cp),len(Cp[0]),len(Cp[0,0]))
     Ny,Nz,Nx = dim
@@ -304,32 +538,175 @@ def get_Ch(
     y = -dCdx_interpolated*normals[:,0] - dCdy_interpolated*normals[:,1] - dCdz_interpolated*normals[:,2] # this is flux against the surface of the obstacle, assuming u dot n = 0
 
     alpha = MtMinvMt @ y # to make gradG dot n = 0
+    Ch = (G_mat @ alpha)*(~interior_mask)
+    if Ch.sum() == 0:
+        print('ERROR: Ch is 0.')
 
-    y_int = G_mat_surface @ alpha
-    
-    alpha_int = MinttMintinvMintt @ y_int
-    ### DELETE ###
-    # alpha_int = np.zeros(len(MinttMintinvMintt))
-    
-    ## now get Ch to return ##
+    # if use_int == 1: # for non-axisymmetric extension
+    #     y_int = G_mat_surface @ alpha
+    #     if use_deriv_for_int:
+    #         y_int_x = dGdx_mat_surface @ alpha
+    #         y_int_y = dGdy_mat_surface @ alpha
+    #         y_int_z = dGdz_mat_surface @ alpha
+    #         y_int = np.stack([y_int, y_int_x, y_int_y, y_int_z]).ravel()
+    #     alpha_int = MinttMintinvMintt @ y_int
+    #     Ch = Ch + (G_mat_int @ alpha_int)*(interior_mask)
+    # elif use_int == 2: # for axisymmetric extension
+    #     ft = G_mat_surface @ alpha
+    #     # gt can be optimized to only one multiplication
+    #     gt = (dGdx_mat_surface @ alpha)*normals_int[:,0] + (dGdy_mat_surface @ alpha)*normals_int[:,1] + (dGdz_mat_surface @ alpha)*normals_int[:,2]
+    #     c,d = get_cd(ABCDtrans_inv,ft,gt,M,N,c_idxs,d_idxs)
+    #     Ch = Ch + (k1mat @ c + k2mat @ d)*(interior_mask)
+    #     alpha_int = np.stack([c,d],axis=1)
+    # else:
+    #     alpha_int = 0
 
-    Ch = (G_mat @ alpha)*(~interior_mask) + (G_mat_int @ alpha_int)*(interior_mask)
-    # Ch = (G_mat @ alpha)*(~interior_mask) # use this if not calculating derivative of Ch_int in rhs function
     Ch = np.reshape(Ch, (Ny,Nz,Nx))
     
     if evaluate:
         print(f'evaluating...')
+        # print(f'Ne: {len(eval_pts)}')
+        # print(f'np.shape(nnv_eval): {np.shape(nnv_eval)}') # should be (Ne,27,3)
+        # print(f'np.shape(AtA_invAt_eval): {np.shape(AtA_invAt_eval)}') # should be (27*Ne,27*Ne)
         print(f'||Ma - y||/||y||: {norm(M @ alpha - y)/norm(y)}')
         
         eval_normals = get_normal_arr(eval_pts, shape_params)
         dCdx_interpolated_eval = triquad_interp(dCdx,nnv_eval,AtA_invAt_eval)
         dCdy_interpolated_eval = triquad_interp(dCdy,nnv_eval,AtA_invAt_eval)
         dCdz_interpolated_eval = triquad_interp(dCdz,nnv_eval,AtA_invAt_eval)
-        leakages_Cp = dCdx_interpolated_eval*eval_normals[:,0] + dCdy_interpolated_eval*eval_normals[:,1] + dCdz_interpolated_eval*eval_normals[:,2]
+        leakages_Cp = dCdx_interpolated_eval*eval_normals[:,0] + dCdy_interpolated_eval*eval_normals[:,1] + dCdz_interpolated_eval*eval_normals[:,2] # note that this leakage doesn't account for wind
 
         leakages_Ch = M_eval @ alpha
         leakages_new = leakages_Ch + leakages_Cp
         print(f'relative RMSE: {norm(leakages_new)/norm(leakages_Cp)}')
-        return Ch, leakages_new, leakages_Cp
+        return alpha, Ch, leakages_new, leakages_Cp
     else: 
-        return alpha,alpha_int,Ch
+        return alpha, Ch, 0, 0
+
+def get_C_int(Cp,
+        nnv,AtA_invAt,
+        MinttMintinvMintt,
+        interior_mask,
+        G_mat_int):
+    dim = (len(Cp),len(Cp[0]),len(Cp[0,0]))
+    Ny,Nz,Nx = dim
+
+    y_int = triquad_interp(Cp,nnv,AtA_invAt)
+    alpha_int = MinttMintinvMintt @ y_int
+    Ch = (G_mat_int @ alpha_int)*(interior_mask)
+    Ch = np.reshape(Ch, (Ny,Nz,Nx))
+
+    # print(f'max y_int: {np.max(y_int)}')
+    # print(f'max alpha * (2*pi*sigma^2)^(3/2): {np.max(np.abs(alpha_int))*(2*pi*0.5**2)**(3/2)}')
+    # print(f'max Ch: {np.max(Ch)}')
+    # sys.exit()
+    print(f'norm Ch: {norm(Ch)}')
+    return alpha_int,Ch
+
+def get_axisymmetric_mfs_points(M,N,rs_ratio,shape_params,rotate_Qmn):
+    if shape_params[-1]==1: # silo
+        h = shape_params[2]
+        r = shape_params[3]
+        rs = r*rs_ratio
+        L = h + pi*r/2
+        Ls = h + pi*rs/2
+        Qn_z = np.linspace(L/(N+1),L-L/(N+1),N)
+        Qns_z = np.linspace(Ls/(N+1),Ls-Ls/(N+1),N)
+        idxs = np.where(Qn_z>h)[0]
+        idxss = np.where(Qns_z>h)[0]
+        dth = np.zeros(N)
+        dths = np.zeros(N)
+        dth[idxs] = (Qn_z[idxs]-h)/r
+        dths[idxss] = (Qns_z[idxss]-h)/rs
+        Qn_x = r*np.cos(dth)
+        Qns_x = rs*np.cos(dths)
+        Qn_z[idxs] = h + r*np.sin(dth[idxs])
+        Qns_z[idxss] = h + rs*np.sin(dths[idxss])
+        phim = np.arange(M)*2*pi/M
+        Qmn_x = np.ravel(Qn_x[np.newaxis,:]*np.cos(phim)[:,np.newaxis])
+        Qmns_x = np.ravel(Qns_x[np.newaxis,:]*np.cos(phim)[:,np.newaxis])
+        Qmn_y = np.ravel(Qn_x[np.newaxis,:]*np.sin(phim)[:,np.newaxis])
+        Qmns_y = np.ravel(Qns_x[np.newaxis,:]*np.sin(phim)[:,np.newaxis])
+        Qmn_z = np.ravel(Qn_z[np.newaxis,:]*np.ones(M)[:,np.newaxis])
+        Qmns_z = np.ravel(Qns_z[np.newaxis,:]*np.ones(M)[:,np.newaxis])
+        
+        Qmn = np.stack([Qmn_x,Qmn_y,Qmn_z],axis=1)
+        Qmns = np.stack([Qmns_x,Qmns_y,Qmns_z],axis=1)
+        if rotate_Qmn: # rotate about z axis
+            Qmns = rotate(Qmns, rotate_Qmn)
+        Qmn = Qmn + np.array([shape_params[0], shape_params[1], shape_params[0]*0])
+        Qmns = Qmns + np.array([shape_params[0], shape_params[1], shape_params[0]*0])
+        
+        return Qmn, Qmns # each of these are (MN, 3)
+
+def get_fgtrans(ft,gt,M,N):
+    ftrans = fft(ft.reshape(M,N),axis=0,norm='ortho')
+    gtrans = fft(gt.reshape(M,N),axis=0,norm='ortho')
+    return ftrans,gtrans
+
+def get_big_transformed_rhs(ft,gt,M,N):
+    ftrans,gtrans = get_fgtrans(ft,gt,M,N) # ftrans, gtrans are M-by-N matrices
+    rhs = np.concatenate([ftrans,gtrans],axis=1).ravel()
+    return rhs
+
+def solve_cdtrans(ABCDtrans_pinv,f,g,M,N):
+    rhs = get_big_transformed_rhs(f,g,M,N)
+    cdtrans = ABCDtrans_pinv @ rhs # this is [c1 d1 c2 d2 ...] (2NM,) and each ci and di is (N,)
+    return cdtrans
+
+def get_cd(ABCDtrans_pinv,f,g,M,N,c_idxs,d_idxs):
+    cdtrans = solve_cdtrans(ABCDtrans_pinv,f,g,M,N)
+    ctrans = cdtrans[c_idxs]
+    dtrans = cdtrans[d_idxs]
+    c = ifft(ctrans.reshape(M,N),axis=0,norm='ortho').ravel()
+    d = ifft(dtrans.reshape(M,N),axis=0,norm='ortho').ravel()
+    return np.real(c),np.real(d)
+
+def get_Ch_int_axisymmetric(alpha,
+                            G_mat_surface, dGdn_mat_surface,
+                            ABCDtrans_pinv, M, N, c_idxs, d_idxs,
+                            k1mat, k2mat, interior_mask,
+                            shape):
+    ft = G_mat_surface @ alpha
+    # gt can be optimized to only one multiplication
+    gt = dGdn_mat_surface @ alpha
+    c,d = get_cd(ABCDtrans_pinv,ft,gt,M,N,c_idxs,d_idxs)
+    Ch_int = (k1mat @ c + k2mat @ d)*(interior_mask)
+    alpha_int = np.stack([c,d],axis=1)
+    Ch_int = np.reshape(Ch_int, shape)
+    return Ch_int, alpha_int
+
+def get_ABCD(M,N,Pmn,Qmn,k1,k2,gradk1,gradk2,shape_params):
+    P1 = Pmn.reshape((M,N,3))[0]
+    Qmn = Qmn.reshape((M,N,3))
+    diffs = P1[:,np.newaxis,np.newaxis,:] - Qmn.transpose((1,0,2))[np.newaxis,:,:,:]
+    normals = get_normal_arr(P1,shape_params)
+    gradk1s = gradk1(diffs)
+    gradk2s = gradk2(diffs)
+    A = k1(diffs)
+    B = k2(diffs)
+    C = (gradk1s * normals[:,np.newaxis,np.newaxis,:]).sum(axis=-1)
+    D = (gradk2s * normals[:,np.newaxis,np.newaxis,:]).sum(axis=-1)
+    return A,B,C,D
+
+def get_ABCDtrans(M,N,Pmn,Qmn,k1,k2,gradk1,gradk2,shape_params):
+    A,B,C,D = get_ABCD(M,N,Pmn,Qmn,k1,k2,gradk1,gradk2,shape_params)
+    # print(f'condn number for A[:,:,0]: {np.linalg.cond(A[:,:,0])}')
+    # print(f'condn number for B[:,:,0]: {np.linalg.cond(B[:,:,0])}')
+    # print(f'condn number for C[:,:,0]: {np.linalg.cond(C[:,:,0])}')
+    # print(f'condn number for D[:,:,0]: {np.linalg.cond(D[:,:,0])}')
+    Atrans = ifft(A,axis=2,norm='forward').transpose((2,0,1)) # putting 'forward' on the ifft should remove the normalization factor
+    Btrans = ifft(B,axis=2,norm='forward').transpose((2,0,1))
+    Ctrans = ifft(C,axis=2,norm='forward').transpose((2,0,1))
+    Dtrans = ifft(D,axis=2,norm='forward').transpose((2,0,1))
+    return Atrans, Btrans, Ctrans, Dtrans
+
+def prefactor_block_ABCDtrans(M,N,Pmn,Qmn,k1,k2,gradk1,gradk2,shape_params):
+    Atrans, Btrans, Ctrans, Dtrans = get_ABCDtrans(M,N,Pmn,Qmn,k1,k2,gradk1,gradk2,shape_params)
+    ABtrans = np.concatenate([Atrans,Btrans],axis=2)
+    CDtrans = np.concatenate([Ctrans,Dtrans],axis=2)
+    ABCDtrans = np.concatenate([ABtrans,CDtrans],axis=1)
+    block_ABCDtrans = g_block_diag(ABCDtrans, format='csc')
+    # ABCDtrans_inv = splu(block_ABCDtrans)
+    ABCDtrans_pinv = pinv(block_ABCDtrans.toarray())
+    return ABCDtrans_pinv

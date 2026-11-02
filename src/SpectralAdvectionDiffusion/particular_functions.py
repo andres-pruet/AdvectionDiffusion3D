@@ -1,4 +1,4 @@
-gpu = False # make sure this matches in the other files
+gpu = True # make sure this matches in the other files
 if gpu:
     print('using gpu')
     import cupy as np
@@ -130,31 +130,132 @@ def get_rhs_2step(C_lag1,C_lag2,dt,D,Ux_lag1,Uy_lag1,Uz_lag1,Ux_lag2,Uy_lag2,Uz_
     return rem + adv + diff + src
 
 def get_rhs_2step_2part(C_lag1,C_lag2,Cp_lag1,Cp_lag2,alpha_lag1,alpha_lag2,dGdx,dGdy,dGdz,dGdx_int,dGdy_int,dGdz_int,alpha_int_lag1,alpha_int_lag2,
-                        dt,D,Ux_lag1,Uy_lag1,Uz_lag1,Ux_lag2,Uy_lag2,Uz_lag2,gamma,c,Dcheb,S_lag1,S_lag2,ik,il,ksq,lsq):
+                        dt,D,Ux_lag1,Uy_lag1,Uz_lag1,Ux_lag2,Uy_lag2,Uz_lag2,gamma,c,Dcheb,S_lag1,S_lag2,ik,il,ksq,lsq,use_int):
     dim = np.shape(C_lag1)
     a = 1/(D*(gamma+c/2))
     rem = -a*(2*gamma*C_lag1 - (gamma-.5)*C_lag2)/dt
     
     grad_dot_UC_lag1_p = Ux_lag1*get_x_deriv(Cp_lag1,ik) + Uy_lag1*get_y_deriv(Cp_lag1,il) + Uz_lag1*get_z_deriv(Cp_lag1,Dcheb)
     grad_dot_UC_lag2_p = Ux_lag2*get_x_deriv(Cp_lag2,ik) + Uy_lag2*get_y_deriv(Cp_lag2,il) + Uz_lag2*get_z_deriv(Cp_lag2,Dcheb)
-    grad_dot_UC_lag1_h = Ux_lag1*(dGdx@alpha_lag1).reshape(dim) + Uy_lag1*(dGdy@alpha_lag1).reshape(dim) + Uz_lag1*(dGdz@alpha_lag1).reshape(dim)
-    grad_dot_UC_lag2_h = Ux_lag2*(dGdx@alpha_lag2).reshape(dim) + Uy_lag2*(dGdy@alpha_lag2).reshape(dim) + Uz_lag2*(dGdz@alpha_lag2).reshape(dim)
-    grad_dot_UC_lag1_int = Ux_lag1*(dGdx_int@alpha_int_lag1).reshape(dim) + Uy_lag1*(dGdy_int@alpha_int_lag1).reshape(dim) + Uz_lag1*(dGdz_int@alpha_int_lag1).reshape(dim)
-    grad_dot_UC_lag2_int = Ux_lag2*(dGdx_int@alpha_int_lag2).reshape(dim) + Uy_lag2*(dGdy_int@alpha_int_lag2).reshape(dim) + Uz_lag2*(dGdz_int@alpha_int_lag2).reshape(dim)
-
-    grad_dot_UC_lag1 = grad_dot_UC_lag1_p + grad_dot_UC_lag1_h + grad_dot_UC_lag1_int
-    grad_dot_UC_lag2 = grad_dot_UC_lag2_p + grad_dot_UC_lag2_h + grad_dot_UC_lag2_int
+    # print(type(dGdx) == sparse.csc_matrix)
+    if type(dGdx) == sparse.csc_matrix: # using dGdx as a flag for not wind_only
+        grad_dot_UC_lag1_h = Ux_lag1*(dGdx@alpha_lag1).reshape(dim) + Uy_lag1*(dGdy@alpha_lag1).reshape(dim) + Uz_lag1*(dGdz@alpha_lag1).reshape(dim)
+        grad_dot_UC_lag2_h = Ux_lag2*(dGdx@alpha_lag2).reshape(dim) + Uy_lag2*(dGdy@alpha_lag2).reshape(dim) + Uz_lag2*(dGdz@alpha_lag2).reshape(dim)
+        if use_int:
+            grad_dot_UC_lag1_int = Ux_lag1*(dGdx_int@alpha_int_lag1).reshape(dim) + Uy_lag1*(dGdy_int@alpha_int_lag1).reshape(dim) + Uz_lag1*(dGdz_int@alpha_int_lag1).reshape(dim)
+            grad_dot_UC_lag2_int = Ux_lag2*(dGdx_int@alpha_int_lag2).reshape(dim) + Uy_lag2*(dGdy_int@alpha_int_lag2).reshape(dim) + Uz_lag2*(dGdz_int@alpha_int_lag2).reshape(dim)
+        else:
+            grad_dot_UC_lag1_int = 0
+            grad_dot_UC_lag2_int = 0
+        grad_dot_UC_lag1 = grad_dot_UC_lag1_p + grad_dot_UC_lag1_h + grad_dot_UC_lag1_int
+        grad_dot_UC_lag2 = grad_dot_UC_lag2_p + grad_dot_UC_lag2_h + grad_dot_UC_lag2_int
+    else:
+        grad_dot_UC_lag1 = grad_dot_UC_lag1_p
+        grad_dot_UC_lag2 = grad_dot_UC_lag2_p
 
     adv = -a*((gamma+1)*(-grad_dot_UC_lag1) - gamma*(-grad_dot_UC_lag2))
 
     # have to redo all this unless gamma=1, c=0
-    grad_squared_C_lag1 = get_2nd_x_deriv(C_lag1,ksq) + get_2nd_y_deriv(C_lag1,lsq) + get_2nd_z_deriv(C_lag1,Dcheb)
-    grad_squared_C_lag2 = get_2nd_x_deriv(C_lag2,ksq) + get_2nd_y_deriv(C_lag2,lsq) + get_2nd_z_deriv(C_lag2,Dcheb)
-    diff = -a*D*((1-gamma-c)*grad_squared_C_lag1 + (c/2)*grad_squared_C_lag2)
+    # grad_squared_C_lag1 = get_2nd_x_deriv(C_lag1,ksq) + get_2nd_y_deriv(C_lag1,lsq) + get_2nd_z_deriv(C_lag1,Dcheb)
+    # grad_squared_C_lag2 = get_2nd_x_deriv(C_lag2,ksq) + get_2nd_y_deriv(C_lag2,lsq) + get_2nd_z_deriv(C_lag2,Dcheb)
+    # diff = -a*D*((1-gamma-c)*grad_squared_C_lag1 + (c/2)*grad_squared_C_lag2)
+    diff = 0 # only if gamma=1, c=0
 
     src = -a*((gamma+1)*(S_lag1) - gamma*(S_lag2))
 
     return rem + adv + diff + src
+
+def get_rhs_1step_pure_advection(C,dt,Ux,Uy,Uz,Dcheb,ik,il):
+    u_dot_grad_C = Ux*get_x_deriv(C,ik) + Uy*get_y_deriv(C,il) + Uz*get_z_deriv(C,Dcheb)
+    return C - dt*u_dot_grad_C
+
+def get_rhs_2step_pure_advection(C_lag1,C_lag2,dt,Ux,Uy,Uz,Dcheb,ik,il):
+    u_dot_grad_C_lag1 = Ux*get_x_deriv(C_lag1,ik) + Uy*get_y_deriv(C_lag1,il) + Uz*get_z_deriv(C_lag1,Dcheb)
+    u_dot_grad_C_lag2 = Ux*get_x_deriv(C_lag2,ik) + Uy*get_y_deriv(C_lag2,il) + Uz*get_z_deriv(C_lag2,Dcheb)
+
+    return C_lag1 - (3/2)*dt*u_dot_grad_C_lag1 + (1/2)*dt*u_dot_grad_C_lag2
+    # return C_lag1 - dt*u_dot_grad_C_lag1
+
+def get_rhs_2step_2part_pure_advection(C_lag1,C_lag2,Cp_lag1,Cp_lag2,alpha_int_lag1,alpha_int_lag2,dGdx_int,dGdy_int,dGdz_int,dt,Ux,Uy,Uz,Dcheb,ik,il,use_int):
+    dim = np.shape(Cp_lag1)
+    # u_dot_grad_C_lag1 = Ux*get_x_deriv(Cp_lag1,ik) + Uy*get_y_deriv(Cp_lag1,il) + Uz*get_z_deriv(Cp_lag1,Dcheb)
+    # u_dot_grad_C_lag2 = Ux*get_x_deriv(Cp_lag2,ik) + Uy*get_y_deriv(Cp_lag2,il) + Uz*get_z_deriv(Cp_lag2,Dcheb)
+    u_dot_grad_C_lag1 = Ux*get_x_deriv(C_lag1,ik) + Uy*get_y_deriv(C_lag1,il) + Uz*get_z_deriv(C_lag1,Dcheb)
+    u_dot_grad_C_lag2 = Ux*get_x_deriv(C_lag2,ik) + Uy*get_y_deriv(C_lag2,il) + Uz*get_z_deriv(C_lag2,Dcheb)
+
+    # if use_int:
+    #     u_dot_grad_C_lag1_int = Ux*(dGdx_int@alpha_int_lag1).reshape(dim) + Uy*(dGdy_int@alpha_int_lag1).reshape(dim) + Uz*(dGdz_int@alpha_int_lag1).reshape(dim)
+    #     u_dot_grad_C_lag2_int = Ux*(dGdx_int@alpha_int_lag2).reshape(dim) + Uy*(dGdy_int@alpha_int_lag2).reshape(dim) + Uz*(dGdz_int@alpha_int_lag2).reshape(dim)
+
+    #     u_dot_grad_C_lag1 = u_dot_grad_C_lag1 + u_dot_grad_C_lag1_int
+    #     u_dot_grad_C_lag2 = u_dot_grad_C_lag2 + u_dot_grad_C_lag2_int
+    return C_lag1 - (3/2)*dt*u_dot_grad_C_lag1 + (1/2)*dt*u_dot_grad_C_lag2 # Adams-Bashforth 2step
+
+def get_rhs_2step_1part_pure_advection(C_lag1,C_lag2,dt,Ux,Uy,Uz,Dcheb,ik,il):
+    u_dot_grad_C_lag1 = Ux*get_x_deriv(C_lag1,ik) + Uy*get_y_deriv(C_lag1,il) + Uz*get_z_deriv(C_lag1,Dcheb)
+    u_dot_grad_C_lag2 = Ux*get_x_deriv(C_lag2,ik) + Uy*get_y_deriv(C_lag2,il) + Uz*get_z_deriv(C_lag2,Dcheb)
+    return C_lag1 - (3/2)*dt*u_dot_grad_C_lag1 + (1/2)*dt*u_dot_grad_C_lag2 # Adams-Bashforth 2step
+
+def get_grad_dot_UC(Cp,alpha,dGdx,dGdy,dGdz,Ux,Uy,Uz,ik,il,Dcheb,interior_mask,obs):
+    dim = np.shape(Cp)
+    grad_dot_UCp = get_x_deriv(Ux*Cp, ik) + get_y_deriv(Uy*Cp, il) + get_z_deriv(Uz*Cp, Dcheb) # this should be done beforehand
+    if obs:
+        grad_dot_UCh = Ux*((dGdx@alpha)*(~interior_mask)).reshape(dim) + Uy*((dGdy@alpha)*(~interior_mask)).reshape(dim) + Uz*((dGdz@alpha)*(~interior_mask)).reshape(dim) # it's actually U dot grad(Ch)
+    else:
+        grad_dot_UCh = 0
+    grad_dot_UC = grad_dot_UCp + grad_dot_UCh
+    return grad_dot_UC
+
+def get_grad_dot_UCh_int_nonsymmetric(Ux,Uy,Uz,dGdx_int,dGdy_int,dGdz_int,alpha_int,interior_mask,dim):
+    grad_dot_UCh_int = Ux*((dGdx_int@alpha_int)*(interior_mask)).reshape(dim) + Uy*((dGdy_int@alpha_int)*(interior_mask)).reshape(dim) + Uz*((dGdz_int@alpha_int)*(interior_mask)).reshape(dim)
+    return grad_dot_UCh_int
+
+def get_grad_dot_UCh_int_axisymmetric(Ux,Uy,Uz,dk1dx,dk2dx,dk1dy,dk2dy,dk1dz,dk2dz,alpha_int,interior_mask,dim):
+    c = alpha_int[:,0]
+    d = alpha_int[:,1]
+    grad_dot_UCh_int = Ux*((dk1dx@c + dk2dx@d)*(interior_mask)).reshape(dim) + Uy*((dk1dy@c + dk2dy@d)*(interior_mask)).reshape(dim) + Uz*((dk1dz@c + dk2dz@d)*(interior_mask)).reshape(dim)
+    return grad_dot_UCh_int
+
+def get_rhs_a(C,grad_dot_UC,D,dt,Ux,Uy,Uz,Dcheb,ik,il,S):
+    lambdasq = 2/(D*dt)
+    rhs = -lambdasq * (C + (dt/2)*(-grad_dot_UC + S))
+    return rhs
+
+def get_rhs_b(C,a,grad_dot_UC,D,dt,Ux,Uy,Uz,Dcheb,ik,il,ksq,lsq,S):
+    lambdasq = 2/(D*dt)
+    grad_dot_Ua = get_x_deriv(Ux*a, ik) + get_y_deriv(Uy*a, il) + get_z_deriv(Uz*a, Dcheb)
+    grad_squared_a = get_2nd_x_deriv(a, ksq) + get_2nd_y_deriv(a, lsq) + get_2nd_z_deriv(a, Dcheb)
+
+    rhs = -lambdasq*( C + dt*( (11/18)*(-grad_dot_UC + S) + (1/18)*(-grad_dot_Ua + S) + (1/6)*(D*grad_squared_a)) )
+    return rhs
+
+def get_rhs_c(C,a,b,grad_dot_UC,D,dt,Ux,Uy,Uz,Dcheb,ik,il,ksq,lsq,S):
+    lambdasq = 2/(D*dt)
+
+    grad_dot_Ua = get_x_deriv(Ux*a, ik) + get_y_deriv(Uy*a, il) + get_z_deriv(Uz*a, Dcheb)
+    grad_dot_Ub = get_x_deriv(Ux*b, ik) + get_y_deriv(Uy*b, il) + get_z_deriv(Uz*b, Dcheb)
+
+    grad_squared_a = get_2nd_x_deriv(a, ksq) + get_2nd_y_deriv(a, lsq) + get_2nd_z_deriv(a, Dcheb)
+    grad_squared_b = get_2nd_x_deriv(b, ksq) + get_2nd_y_deriv(b, lsq) + get_2nd_z_deriv(b, Dcheb)
+
+    rhs = -lambdasq*( C + dt*( (5/6)*(-grad_dot_UC + S) - (5/6)*(-grad_dot_Ua + S) + (1/2)*(-grad_dot_Ub + S)
+                              - (1/2)*(D*grad_squared_a) + (1/2)*(D*grad_squared_b) ) )
+    return rhs
+
+def get_rhs_rk3(C,a,b,c,grad_dot_UC,D,dt,Ux,Uy,Uz,Dcheb,ik,il,ksq,lsq,S):
+    lambdasq = 2/(D*dt)
+
+    grad_dot_Ua = get_x_deriv(Ux*a, ik) + get_y_deriv(Uy*a, il) + get_z_deriv(Uz*a, Dcheb)
+    grad_dot_Ub = get_x_deriv(Ux*b, ik) + get_y_deriv(Uy*b, il) + get_z_deriv(Uz*b, Dcheb)
+    grad_dot_Uc = get_x_deriv(Ux*c, ik) + get_y_deriv(Uy*c, il) + get_z_deriv(Uz*c, Dcheb)
+
+    grad_squared_a = get_2nd_x_deriv(a, ksq) + get_2nd_y_deriv(a, lsq) + get_2nd_z_deriv(a, Dcheb)
+    grad_squared_b = get_2nd_x_deriv(b, ksq) + get_2nd_y_deriv(b, lsq) + get_2nd_z_deriv(b, Dcheb)
+    grad_squared_c = get_2nd_x_deriv(c, ksq) + get_2nd_y_deriv(c, lsq) + get_2nd_z_deriv(c, Dcheb)
+
+    rhs = -lambdasq*( C + dt*( (1/4)*(-grad_dot_UC+S) + (7/4)*(-grad_dot_Ua + S) + (3/4)*(-grad_dot_Ub + S) - (7/4)*(-grad_dot_Uc + S)
+                              + (3/2)*(D*grad_squared_a) - (3/2)*(D*grad_squared_b) + (1/2)*(D*grad_squared_c) ) )
+    return rhs
 
 def BCRows(N):
     '''

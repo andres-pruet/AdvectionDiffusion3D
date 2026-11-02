@@ -1,0 +1,28 @@
+{
+  "files.exclude": {
+    ".git": true,
+    ".DS_Store": true,
+    "node_modules": true,
+    "__pycache__": true,
+    ".next": true,
+    "dist": true,
+    "build": true
+  },
+  "search.exclude": {
+    "node_modules": true,
+    "bower_components": true,
+    ".code-search": true,
+    "dist": true,
+    "build": true,
+    ".next": true,
+    "coverage": true
+  },
+
+  
+  "git.enabled": true,
+  "git.autorefresh": false,
+  "git.autofetch": false,
+  "git.decorations.enabled": false
+
+  
+}

@@ -14,6 +14,7 @@ from SpectralAdvectionDiffusion import *
 from matplotlib import pyplot as plt
 norm = np.linalg.norm
 
+# grid setup
 dx = 1/4
 Lx = 8
 Ly = 8
@@ -24,6 +25,9 @@ D = 1
 gamma = 1
 c = 0
 
+# General MFS parameters
+Ns_ratio = 5/6
+
 # initial conditions for C
 source_location = np.array([3,4,4]) # put this nearby the obstacle
 source_spread = 0.5
@@ -32,7 +36,8 @@ n_copies = 10
 
 # obstacle parameters
 obstacle = True
-shape_params = np.array([4,4,4,1,0]) # uncomment for sphere
+shape_params = np.array([4,4,4,2,0]) # uncomment for sphere
+# shape_params = np.array([4,4,4,2,1]) # uncomment for silo
 
 # wind MFS parameters
 uinf = np.array([10,0,0]) # wind in x,y,z direction. Wind in z must be 0.
@@ -42,14 +47,12 @@ Ns_wind = 100 # currently also using this as Ns_wind_int. Investigate later.
 Nb_wind = 120
 
 # concentration MFS parameters
-rs_conc = 0.8
+rs_conc = 1.0
 cutoff = 35
-rs_conc_int = .5
+rs_conc_int = shape_params[3]-.5
 Nb_conc = 10
-Ns_conc = 10
-# Nb_conc_int = 60 # currently just using Nb_conc for this number. Investigate later.
-Ns_conc_int = 10
 sigma = .5
+threshold = 1e-06
 
 h = simulate(
     gpu,
@@ -74,17 +77,15 @@ h = simulate(
     uinf,
     rs_wind,
     rs_wind_int,
-    Ns_wind,
     Nb_wind,
 
     # concentration MFS parameters
     rs_conc,
-    cutoff,
     rs_conc_int,
     Nb_conc,
-    Ns_conc,
-    Ns_conc_int,
+    Ns_ratio, # affects both concentration and wind source points. Investigate this.
     sigma,
+    threshold
     )
 
 ## calculate naive concentration field ##
@@ -118,14 +119,14 @@ AtA_invAt = AtA_inv @ A_t
 print('got AtA_invAt')
 
 ## calculate leakage versus surface points ##
-Nb_vec = np.array([144,180,204,240], dtype=int)
-Ns_vec = np.array([100,144,180,204], dtype=int)
+Nb_vec = np.array([144], dtype=int)
+# Nb_vec = np.array([144,180,204,240], dtype=int)
+# Ns_vec = np.array([100,144,180,204], dtype=int)
 # Nb_vec = np.array([20,30], dtype=int)
 # Ns_vec = np.array([10,20], dtype=int)
 leakage_vec_new = np.zeros(len(Nb_vec))
 for i in np.arange(len(Nb_vec)):
     Nb_conc = int(Nb_vec[i])
-    Ns_conc = int(Ns_vec[i])
     h = simulate(
     gpu,
     dx,
@@ -149,17 +150,15 @@ for i in np.arange(len(Nb_vec)):
     uinf,
     rs_wind,
     rs_wind_int,
-    Ns_wind,
     Nb_wind,
 
     # concentration MFS parameters
     rs_conc,
-    cutoff,
     rs_conc_int,
     Nb_conc,
-    Ns_conc,
-    Ns_conc_int,
+    Ns_ratio, # affects both concentration and wind source points. Investigate this.
     sigma,
+    threshold
     )
 
     M_eval,_ = precompute_mfs_matrices(h.source_points, h.source_points_int, eval_pts, sigma, h.alphasq, shape_params)
@@ -168,9 +167,9 @@ for i in np.arange(len(Nb_vec)):
         h.surface_points,
         h.ik,h.il,h.Dcheb,
         h.nnv,h.AtA_invAt,
-        shape_params,
+        shape_params,h.normals_conc,
         h.MtMinvMt,h.MinttMintinvMintt,
-        h.Ch_support_mask, h.interior_mask,
+        h.interior_mask,
         h.G_mat_surface, h.G_mat, h.G_mat_int,
         evaluate=True, M=h.M, M_eval=M_eval, eval_pts=eval_pts, nnv_eval=nnv_eval, AtA_invAt_eval=AtA_invAt,
            )
