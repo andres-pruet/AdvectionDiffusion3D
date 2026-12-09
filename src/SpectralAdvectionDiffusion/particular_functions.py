@@ -20,6 +20,25 @@ import sys
 pi = np.pi
 norm = np.linalg.norm
 
+def get_grid_points(Lx,Ly,Lz,dx):
+    Nx = int(np.round(Lx / dx))
+    if Nx%2:
+        Nx = Nx+1
+    Ny = int(np.round(Ly / dx))
+    if Ny%2:
+        Ny = Ny+1
+    Lx = dx*Nx
+    Ly = dx*Ny
+    Nz = int(np.round(pi/(np.arcsin(2*dx/Lz))+1)) # this should make the ratio dx/dz close to 1 at the center.
+    xx = dx*np.arange(1,Nx+1)
+    yy = dx*np.arange(1,Ny+1)
+    Dcheb0,zz0 = cheb(Nz-1)
+    zz = Lz*0.5*(zz0+1)
+    Dcheb = Dcheb0 / (Lz*0.5)
+    Y,Z,X = np.meshgrid(yy,zz,xx, indexing='ij')
+    grid_pts = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=1)
+    return grid_pts,xx,yy,zz,X,Y,Z
+
 def g_block_diag(mats, format=None, dtype=None):
     """
     Build a block diagonal sparse matrix from provided matrices.

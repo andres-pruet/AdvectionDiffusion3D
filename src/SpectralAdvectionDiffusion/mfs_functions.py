@@ -8,6 +8,7 @@ if gpu:
     from cupyx.scipy.special import k1
     from cupyx.scipy import sparse
     from cupyx.scipy.sparse.linalg import splu
+    from cupyx.scipy.sparse.linalg import lsqr
     from cupyx.scipy.spatial import KDTree
     def njit(fastmath=0):
         def decorator(func):
@@ -23,6 +24,7 @@ else:
     from scipy.special import k1
     from scipy import sparse
     from scipy.sparse.linalg import splu
+    from scipy.sparse.linalg import lsqr
     from scipy.spatial import KDTree
     from numba import njit
 import sys
@@ -166,6 +168,38 @@ def gradG_conc(x,xj,k):
     dGdz = -diffs[:,:,2]*np.exp(-k*R)*(k/R**2 + 1 / R**3) + diffs_mirr[:,:,2] * np.exp(-k*R_mirr) * (k/R_mirr**2 + 1/R_mirr**3)
     return dGdx, dGdy, dGdz
 
+def get_r_val(lam,t):
+    v = np.zeros(2)
+    v[0] = 1
+    v[1] = -np.log(t)/lam
+    return np.max(v)
+
+def get_r_deriv(lam, t, x0, thresh):
+    # x0: starting guess for Newton's method
+    # thresh: convergence criteria for Newton's method
+
+    def f(r):
+        return r**5*lam - r**4 - t*np.exp(lam*r)
+
+    def fprime(r):
+        return 5*lam*r**4 - 4*r**3 - t*lam*np.exp(lam*r)
+
+    def newtstep(x):
+        # print(f'x,fx,fprimex: {x}, {f(x)}, {fprime(x)}')
+        return x - f(x)/fprime(x)
+
+    def find_root(x0,thresh):
+        x = x0
+        while np.abs(f(x))>thresh:
+            x = newtstep(x)
+        return x
+
+    # first, f(x) has to start < 0.
+    while f(x0) > 0:
+        x0 = x0+1
+
+    return find_root(x0,thresh)
+
 def gradG_conc_int(x,xj,sigma):
     diffs = x[:, np.newaxis, :] - xj[np.newaxis, :, :] # diffs_inm = x_im - xj_nm
     Rsq = (diffs**2).sum(axis=2)
@@ -260,7 +294,8 @@ def get_ABL_wind(pts, z0, z_msr, uinf):
     uy = uinf[1]*np.log((z+z0)/z0)/np.log((z_msr+z0)/z0)
     return ux,uy
 
-def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_points, source_points, source_points_int, z0, z_msr, obstacle, interpolate_wind_from_data, wind_data_points, wind_data_values):
+def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_points, source_points, source_points_int, z0, z_msr, obstacle,
+                   interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh):
     # by default grid_pts is 2-by-N
     Nx = len(xx)
     Ny = len(yy)
@@ -268,24 +303,68 @@ def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_poi
     dim = (Ny,Nz,Nx)
 
     if interpolate_wind_from_data: # linear interpolation (with weighted means)
-        tr = KDTree(wind_data_points)
-        dists, npi = tr.query(grid_pts,k=interpolate_wind_from_data) # npi means "nearest points indices"
-        weights = dists.sum(axis=1)[:,np.newaxis] - dists # get weights for linear interpolation
-        weights = weights / weights.sum(axis=1)[:,np.newaxis] # weights should add to 1
-        Ux = ((wind_data_values[npi, 0]*weights).sum(axis=1)*(~interior_mask)).reshape(dim)
-        Uy = ((wind_data_values[npi, 1]*weights).sum(axis=1)*(~interior_mask)).reshape(dim)
-        Uz = ((wind_data_values[npi, 2]*weights).sum(axis=1)*(~interior_mask)).reshape(dim)
-        alpha = 0
+        # set up interp parameters
+        total_grid_pts = len(grid_pts)
+        exps = get_interp_exponents(interpolate_wind_from_data)
+        max_neighbors_wind = 12*len(exps) # this maximum is HARDCODED or now, due to space issues.
 
-        # now we got wind on the exterior, but we need to extend to interior.
-        # first, get wind data on the surface points
-        dists_surface, npi_surface = tr.query(surface_points,k=interpolate_wind_from_data) # consider changing the value for k when interpolating to surface points.
-        # weights_surface = dists_surface.sum(axis=1)[:,np.newaxis] - dists_surface # get weights for linear interpolation
-        weights_surface = np.ones(np.shape(dists_surface))
-        weights_surface = weights_surface / weights_surface.sum(axis=1)[:,np.newaxis]
-        y_int1 = (wind_data_values[npi_surface, 0]*weights_surface).sum(axis=1)
-        y_int2 = (wind_data_values[npi_surface, 0]*weights_surface).sum(axis=1)
-        y_int3 = (wind_data_values[npi_surface, 0]*weights_surface).sum(axis=1)
+        # collect points in space: interpolate from wind_data_points, onto grid_pts_exterior.
+        exterior_idxs = np.where(~interior_mask)[0]
+        interior_idxs = np.where(interior_mask)[0]
+        grid_pts_exterior = grid_pts[exterior_idxs]
+        tr = KDTree(wind_data_points)
+        dists, npi_full = tr.query(grid_pts_exterior,k=max_neighbors_wind) # npi[i,j] = grid_pts[i] neighbor[j]'s index
+        nnv_coord_full = np.zeros((len(grid_pts_exterior), max_neighbors_wind, 3))
+        nnv_coord_full[:,:,0] = wind_data_points[npi_full,0]
+        nnv_coord_full[:,:,1] = wind_data_points[npi_full,1]
+        nnv_coord_full[:,:,2] = wind_data_points[npi_full,2]
+
+        dists, npi_full_surface = tr.query(surface_points,k=max_neighbors_wind) # npi[i,j] = grid_pts[i] neighbor[j]'s index
+        nnv_coord_full_surface = np.zeros((len(surface_points), max_neighbors_wind, 3))
+        nnv_coord_full_surface[:,:,0] = wind_data_points[npi_full_surface,0]
+        nnv_coord_full_surface[:,:,1] = wind_data_points[npi_full_surface,1]
+        nnv_coord_full_surface[:,:,2] = wind_data_points[npi_full_surface,2]
+        # interp windfield to grid points (exterior)
+        print(f'getting interp matrices for grid_pts_exterior windfield...')
+        Vinv, Gx, Gy, Gz, interp_nn = get_interp_matrices(grid_pts_exterior, nnv_coord_full, 0, exps, svd_thresh, max_dist_thresh)
+        print(f'getting interp matrices for surface points windfield...')
+        Vinv_surface, Gx, Gy, Gz, interp_nn_surface = get_interp_matrices(surface_points, nnv_coord_full_surface, 0, exps, svd_thresh, max_dist_thresh)
+
+        npi = npi_full[:,:interp_nn]
+        Ux_ext = triquad_interp_values(wind_data_values[:,0],npi,Vinv)
+        Uy_ext = triquad_interp_values(wind_data_values[:,1],npi,Vinv)
+        Uz_ext = triquad_interp_values(wind_data_values[:,2],npi,Vinv)
+        Ux = np.zeros(total_grid_pts)
+        Uy = np.zeros(total_grid_pts)
+        Uz = np.zeros(total_grid_pts)
+        Ux[exterior_idxs] = Ux_ext
+        Uy[exterior_idxs] = Uy_ext
+        Uz[exterior_idxs] = Uz_ext
+        
+        # interp windfield to surface points
+        npi_surface = npi_full_surface[:,:interp_nn_surface]
+        Ux_surface = triquad_interp_values(wind_data_values[:,0],npi_surface,Vinv_surface)
+        Uy_surface = triquad_interp_values(wind_data_values[:,1],npi_surface,Vinv_surface)
+        Uz_surface = triquad_interp_values(wind_data_values[:,2],npi_surface,Vinv_surface)
+        alpha = 0
+        print(f'max Ux surface: {np.max(np.abs(Ux_surface))}')
+
+        y_int1 = Ux_surface
+        y_int2 = Uy_surface
+        y_int3 = Uz_surface
+
+        # calculate error on surface
+        normal_arr = get_normal_arr(surface_points, shape_params)
+        nx = normal_arr[:,0]
+        ny = normal_arr[:,1]
+        nz = normal_arr[:,2]
+        leakage = y_int1*nx + y_int2*ny + y_int3*nz
+        print(f'||u dot n||/sqrt(n): {norm(leakage)/np.sqrt(len(leakage))} (n = {len(leakage)})')
+        # print(f'max wind data values: {np.max(norm(wind_data_values,axis=1))}')
+        # print(f'max U ext: {np.max(norm(np.stack([Ux,Uy,Uz],axis=1),axis=1))}')
+
+        # print(f'where max Uext: {grid_pts[np.argmax(norm(np.stack([Ux,Uy,Uz],axis=1),axis=1))]}')
+        xumax = grid_pts[np.argmax(norm(np.stack([Ux,Uy,Uz],axis=1),axis=1))]
 
         # interior wind is solved with the same formula we usually use.
         M_int1,M_int2,M_int3 = gradG_wind(surface_points, source_points_int)
@@ -293,13 +372,17 @@ def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_poi
         alpha_int_y = solve_ols(M_int2,y_int2)
         alpha_int_z = solve_ols(M_int3,y_int3)
         dGdx_mat_int, dGdy_mat_int, dGdz_mat_int = gradG_wind(grid_pts, source_points_int)
-        Ux_int = np.reshape((dGdx_mat_int @ alpha_int_x)*(interior_mask), (Ny,Nz,Nx))
-        Uy_int = np.reshape((dGdy_mat_int @ alpha_int_y)*(interior_mask), (Ny,Nz,Nx))
-        Uz_int = np.reshape((dGdz_mat_int @ alpha_int_z)*(interior_mask), (Ny,Nz,Nx))
+        Ux_int = (dGdx_mat_int @ alpha_int_x)*(interior_mask)
+        Uy_int = (dGdy_mat_int @ alpha_int_y)*(interior_mask)
+        Uz_int = (dGdz_mat_int @ alpha_int_z)*(interior_mask)
+        print(f'max U int: {np.max(norm(np.stack([Ux_int,Uy_int,Uz_int],axis=1),axis=1))}')
 
         Ux = Ux + Ux_int
         Uy = Uy + Uy_int
         Uz = Uz + Uz_int
+        Ux = Ux.reshape(dim)
+        Uy = Uy.reshape(dim)
+        Uz = Uz.reshape(dim)
 
     else:
         if z0==0:
@@ -342,6 +425,10 @@ def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_poi
                 y_int1 = dGdx_mat_surface @ alpha + uinf_surface_x # this is u(x) on the surface
                 y_int2 = dGdy_mat_surface @ alpha + uinf_surface_y # this is u(y) on the surface
                 y_int3 = dGdz_mat_surface @ alpha # this is u(z) on the surface
+
+                # look at wind leakage:
+                leakage = y_int1*normal_arr_x + y_int2*normal_arr_y + y_int3*normal_arr_z
+                print(f'||u dot n||/sqrt(n): {norm(leakage)/np.sqrt(len(leakage))} (n = {len(leakage)})')
 
                 alpha_int_x = solve_ols(M_int1,y_int1)
                 alpha_int_y = solve_ols(M_int2,y_int2)
@@ -435,10 +522,10 @@ def getmfsy(Cp,ik,il,Dcheb,nnv,AtA_invAt,normals,Ux_surface,Uy_surface,Uz_surfac
     dCdx = np.real(get_x_deriv(Cp,ik))
     dCdy = np.real(get_y_deriv(Cp,il))
     dCdz = np.real(get_z_deriv(Cp, Dcheb))
-    dCdx_interpolated = triquad_interp(dCdx,nnv,AtA_invAt)
-    dCdy_interpolated = triquad_interp(dCdy,nnv,AtA_invAt)
-    dCdz_interpolated = triquad_interp(dCdz,nnv,AtA_invAt)
-    C_interpolated = triquad_interp(Cp,nnv,AtA_invAt)
+    dCdx_interpolated = triquad_interp(dCdx,nnv,AtA_invAt,solve_method)
+    dCdy_interpolated = triquad_interp(dCdy,nnv,AtA_invAt,solve_method)
+    dCdz_interpolated = triquad_interp(dCdz,nnv,AtA_invAt,solve_method)
+    C_interpolated = triquad_interp(Cp,nnv,AtA_invAt,solve_method)
 
     y_diff = -dCdx_interpolated*normals[:,0] - dCdy_interpolated*normals[:,1] - dCdz_interpolated*normals[:,2]
 
@@ -478,47 +565,159 @@ def in_Ch_support_vec(pts, params, lambdasq, cutoff, interior_mask):
         mask = interior_mask | (dists > r + cutoff/np.sqrt(lambdasq))
         return ~mask
 
-def get_27_nearest_vec(surface_points,grid_pts,interior_mask,Nx,Nz,n):
+def get_nearest_vec(surface_points,grid_pts,interior_mask,Nx,Nz, n=1000, chunk = 128):
     # surface_pts in (Ns,3), grid_pts in (N,3)
-    # actually takes n nearest (n = 8 or 27)
-    # returns Ns-by-27-by-3 grid, the dimensions are y_idx,z_idx,x_idx.
-    sq = surface_points[:, np.newaxis, :] - grid_pts[np.newaxis, :, :]  # (Ns, N, 3)
-    dists = np.sqrt((sq ** 2).sum(axis=2))                               # (Ns, N)
-    large = np.finfo(np.float64).max / 2
-    mask = interior_mask[np.newaxis, :] | (dists == 0.0)   # (Ns, N)
-    dists = np.where(mask, large, dists) # set masked values to large.
-    order = np.argsort(dists, axis=1)[:, :n]               # (Ns, 27)
+    # actually takes n nearest
+    # returns Ns-by-n-by-3 grid, the dimensions are y_idx,z_idx,x_idx.
+    i = 0
+    order = []
+    while i*chunk < len(surface_points):
+        # print(f'chunk: {i}')
+        sq = surface_points[(i*chunk):((i+1)*chunk), np.newaxis, :] - grid_pts[np.newaxis, :, :]  # (Ns, N, 3)
+        dists = np.sqrt((sq ** 2).sum(axis=2))                               # (Ns, N)
+        large = np.finfo(np.float64).max / 2
+        mask = interior_mask[np.newaxis, :] | (dists == 0.0)   # (Ns, N)
+        dists = np.where(mask, large, dists) # set masked values to large.
+        order.append(np.argsort(dists, axis=1)[:, :n])    # (Ns, n)
+        i = i+1
 
     # ── Convert flat indices back to (y_idx,z_idx,x_idx) pairs ─────────────────
+    order = np.concatenate(order)
     x_indices = order % Nx
     y_indices = order // (Nx*Nz)
     z_indices = (order // Nx) % Nz
-
     indices = np.stack([y_indices, z_indices, x_indices], axis=2)
     return indices.astype(int)
 
-def triquad_interp(C,nnv,AtA_invAt):
+def get_nnv_coord(surface_points,grid_pts,xx,yy,zz,interior_mask):
+    Nx = len(xx)
+    Nz = len(zz)
+    nnv = get_nearest_vec(surface_points,grid_pts,interior_mask,Nx,Nz) # nnv stands for "nearest neighbor vector"
+    nnv_coord = np.zeros(np.shape(nnv))
+    nnv_coord[:,:,0] = xx[nnv[:,:,2]]
+    nnv_coord[:,:,1] = yy[nnv[:,:,0]]
+    nnv_coord[:,:,2] = zz[nnv[:,:,1]]
+    return nnv_coord,nnv
+
+def get_interp_exponents(p):
+    """Monomial exponents of total degree <= p in graded order.
+
+    Index 0 is the constant, indices 1, 2, 3 are x, y, z.
+    """
+    e = [(a, b, d - a - b)
+         for d in range(p + 1)
+         for a in range(d, -1, -1)
+         for b in range(d - a, -1, -1)]
+    return np.array(e)
+
+def get_interp_matrices(surface_points, nnv_coord_full, interp_nn_initial, exps, svd_thresh, max_dist_thresh):
+    ## get the matrix to invert.
+    ill_conditioned = True
+    max_distance = 0
+    interp_nn = interp_nn_initial
+    nterms = len(exps)
+    maxneighbors = np.shape(nnv_coord_full)[1]
+    print(f'maxneighbors: {maxneighbors}')
+    print(f'nterms: {nterms}')
+    
+    while ill_conditioned and (max_distance < max_dist_thresh) and (interp_nn + 3*nterms <= maxneighbors):
+        interp_nn = interp_nn + 3*nterms # this 3 is hardcoded for now, might want more granular search later.
+        print(f'trying interp_nn = {interp_nn}')
+        nnv_coord = nnv_coord_full[:,:interp_nn,:]
+        Ns = len(nnv_coord_full)
+
+        # first, get V. V[i,j,k] = (nnv[i,j] - surface_point[i])[0]**(exps[k,0]) + ... + (nnv[i,j] - surface_point[i])[2]**(exps[k,2])
+        Xs = nnv_coord - surface_points[:,np.newaxis,:] # Xs[i,j,k] = (nnv[i,j] - surface_points[i])[k]
+        V = np.zeros((len(surface_points), interp_nn, nterms))
+        for k in np.arange(nterms):
+            V[:,:,k] = Xs[:,:,0]**(exps[k,0]) * Xs[:,:,1]**(exps[k,1]) * Xs[:,:,2]**(exps[k,2])
+
+        # find max distance from a surf point to a neighbor
+        R = np.sqrt((Xs**2).sum(axis=2))
+        max_distance = np.max(R)
+
+        # rescale rows and columns of V before inverting
+        D = norm(V, axis=1)
+        D[D == 0] = 1
+        A = V / D[:,None,:]
+
+        # now, get pseudoinverse of A. This requires choosing a threshold for singular values. For each system, keep track of how many singular values were discarded.
+        U, S, Vh = np.linalg.svd(A, full_matrices=False) # if A is (nn,nterms) with nn > nterms, then just store the first nterms rows.
+        keep = S / S[:,:1] > svd_thresh
+        num_svals_discarded = np.sum(~keep, axis=1)
+        print(f'np.max(num_svals_discarded): {np.max(num_svals_discarded)}')
+        print(f'number ill conditioned: {np.sum(num_svals_discarded>0)}')
+        if np.sum(num_svals_discarded>0):
+            ill_conditioned = True
+        else:
+            ill_conditioned = False
+        
+    if max_distance >= max_dist_thresh:
+        print(f'Warning: reached max distance threshold for interpolation.')
+    print(f'Max distance for interpolation: {max_distance}')
+    if interp_nn > maxneighbors:
+        print(f'warning: max neighbors (provided by nnv) has been reached.')
+    print(f'Number of systems still ill-conditioned: {np.sum(num_svals_discarded>0)} out of {len(num_svals_discarded)}.')
+
+    Sinv = np.where(keep, 1.0 / np.where(keep, S, 1.0), 0.0)
+    Ainv_scaled = np.einsum('bik,bk,bkj -> bij', Vh.transpose((0,2,1))[:,:4,:], Sinv, U.transpose((0,2,1)))
+
+    # rescale
+    Ainv = Ainv_scaled / D[:,:4,None]
+
+    Vinv_shape = (Ns, interp_nn*Ns)
+    row_idxs = np.repeat(np.arange(Ns),interp_nn)
+    col_idxs = np.arange(interp_nn*Ns)
+
+    Vinv_data = Ainv[:,0,:].ravel()
+    Vinv = sparse.csr_matrix((Vinv_data, (row_idxs, col_idxs)), shape=Vinv_shape)
+    Gx_data = Ainv[:,1,:].ravel()
+    Gx = sparse.csr_matrix((Gx_data, (row_idxs, col_idxs)), shape=Vinv_shape)
+    Gy_data = Ainv[:,2,:].ravel()
+    Gy = sparse.csr_matrix((Gy_data, (row_idxs, col_idxs)), shape=Vinv_shape)
+    Gz_data = Ainv[:,3,:].ravel()
+    Gz = sparse.csr_matrix((Gz_data, (row_idxs, col_idxs)), shape=Vinv_shape)
+
+    return Vinv, Gx, Gy, Gz, interp_nn
+
+def triquad_interp_old(C,nnv,AtA_invAt,solve_method):
     # nnv should be Ns-by-27-by-3.
     # it has [y-coord,z-coord,x-coord]
     # should work for quadratic and linear interpolation
     Ns = len(nnv)
-    ncols = len(AtA_invAt[0])
+    ncols = np.shape(AtA_invAt)[1]
     nterms = ncols // Ns
     big_y = C[nnv[:,:,0], nnv[:,:,1], nnv[:,:,2]].reshape((-1))
 
-    beta = AtA_invAt @ big_y
+    if solve_method == 'invert':
+        beta = AtA_invAt @ big_y
+    elif solve_method == 'lsqr':
+        beta = lsqr(AtA_invAt, big_y)[0]
+    print(f'norm beta: {norm(beta)}')
+    Ainv = splu(AtA_invAt)
     f = beta[np.arange(Ns)*nterms]
 
     return f
 
-def get_Ch(
+def triquad_interp(C,nnv,Vinv,Gx,Gy,Gz):
+    big_y = C[nnv[:,:,0], nnv[:,:,1], nnv[:,:,2]].reshape((-1))
+    val = Vinv @ big_y
+    grad = np.stack([Gx @ big_y, Gy @ big_y, Gz @ big_y], axis=1)
+    return val, grad
+
+def triquad_interp_values(C,npi,Vinv):
+    big_y = C[npi.ravel()]
+    val = Vinv @ big_y
+    return val
+
+def get_Ch_old(
         Cp,
         surface_points,
         ik,il,Dcheb,
         nnv,AtA_invAt,
         shape_params,normals,
         MtMinvMt,
-        interior_mask,
+        interior_mask,solve_method,
         G_mat,
         evaluate, M, M_eval, eval_pts, nnv_eval, AtA_invAt_eval,
            ):
@@ -531,9 +730,9 @@ def get_Ch(
     dCdy = np.real(get_y_deriv(Cp,il))
     dCdz = np.real(get_z_deriv(Cp, Dcheb))
 
-    dCdx_interpolated = triquad_interp(dCdx,nnv,AtA_invAt)
-    dCdy_interpolated = triquad_interp(dCdy,nnv,AtA_invAt)
-    dCdz_interpolated = triquad_interp(dCdz,nnv,AtA_invAt)
+    dCdx_interpolated = triquad_interp(dCdx,nnv,AtA_invAt,solve_method)
+    dCdy_interpolated = triquad_interp(dCdy,nnv,AtA_invAt,solve_method)
+    dCdz_interpolated = triquad_interp(dCdz,nnv,AtA_invAt,solve_method)
 
     y = -dCdx_interpolated*normals[:,0] - dCdy_interpolated*normals[:,1] - dCdz_interpolated*normals[:,2] # this is flux against the surface of the obstacle, assuming u dot n = 0
 
@@ -565,20 +764,69 @@ def get_Ch(
     
     if evaluate:
         print(f'evaluating...')
-        # print(f'Ne: {len(eval_pts)}')
-        # print(f'np.shape(nnv_eval): {np.shape(nnv_eval)}') # should be (Ne,27,3)
-        # print(f'np.shape(AtA_invAt_eval): {np.shape(AtA_invAt_eval)}') # should be (27*Ne,27*Ne)
         print(f'||Ma - y||/||y||: {norm(M @ alpha - y)/norm(y)}')
         
         eval_normals = get_normal_arr(eval_pts, shape_params)
-        dCdx_interpolated_eval = triquad_interp(dCdx,nnv_eval,AtA_invAt_eval)
-        dCdy_interpolated_eval = triquad_interp(dCdy,nnv_eval,AtA_invAt_eval)
-        dCdz_interpolated_eval = triquad_interp(dCdz,nnv_eval,AtA_invAt_eval)
+        dCdx_interpolated_eval = triquad_interp(dCdx,nnv_eval,AtA_invAt_eval,solve_method)
+        dCdy_interpolated_eval = triquad_interp(dCdy,nnv_eval,AtA_invAt_eval,solve_method)
+        dCdz_interpolated_eval = triquad_interp(dCdz,nnv_eval,AtA_invAt_eval,solve_method)
         leakages_Cp = dCdx_interpolated_eval*eval_normals[:,0] + dCdy_interpolated_eval*eval_normals[:,1] + dCdz_interpolated_eval*eval_normals[:,2] # note that this leakage doesn't account for wind
 
         leakages_Ch = M_eval @ alpha
         leakages_new = leakages_Ch + leakages_Cp
         print(f'relative RMSE: {norm(leakages_new)/norm(leakages_Cp)}')
+        
+        return alpha, Ch, leakages_new, leakages_Cp
+    else: 
+        return alpha, Ch, 0, 0
+
+def get_Ch(
+        Cp,
+        surface_points,
+        ik,il,Dcheb,
+        nnv,Vinv,Gx,Gy,Gz,
+        shape_params,normals,
+        MtMinvMt,
+        interior_mask,solve_method,
+        G_mat,
+        evaluate, M, M_eval, eval_pts, nnv_eval, Vinv_eval,Gx_eval,Gy_eval,Gz_eval,
+           ):
+    # here, only calculate Ch on the exterior. Add Ch_int later.
+    
+    dim = (len(Cp),len(Cp[0]),len(Cp[0,0]))
+    Ny,Nz,Nx = dim
+
+    interp_surface_values, interp_surface_grad = triquad_interp(Cp,nnv,Vinv,Gx,Gy,Gz)
+    dCdx_interpolated = interp_surface_grad[:,0]
+    dCdy_interpolated = interp_surface_grad[:,1]
+    dCdz_interpolated = interp_surface_grad[:,2]
+    if evaluate and (len(surface_points) != len(np.unique(dCdx_interpolated))):
+        print(f'Warning: interpolated surface values are not unique: {len(surface_points)} vs {len(np.unique(dCdx_interpolated))}')
+
+    y = -dCdx_interpolated*normals[:,0] - dCdy_interpolated*normals[:,1] - dCdz_interpolated*normals[:,2] # this is flux against the surface of the obstacle, assuming u dot n = 0
+
+    alpha = MtMinvMt @ y # to make gradG dot n = 0
+    Ch = (G_mat @ alpha)*(~interior_mask)
+    if Ch.sum() == 0:
+        print('ERROR: Ch is 0.')
+
+    Ch = np.reshape(Ch, (Ny,Nz,Nx))
+    
+    if evaluate:
+        print(f'evaluating...')
+        print(f'||Ma - y||/||y||: {norm(M @ alpha - y)/norm(y)}')
+        
+        eval_normals = get_normal_arr(eval_pts, shape_params)
+        interp_eval_values, interp_eval_grad = triquad_interp(Cp,nnv_eval,Vinv_eval,Gx_eval,Gy_eval,Gz_eval)
+        dCdx_interpolated_eval = interp_eval_grad[:,0]
+        dCdy_interpolated_eval = interp_eval_grad[:,1]
+        dCdz_interpolated_eval = interp_eval_grad[:,2]
+        leakages_Cp = dCdx_interpolated_eval*eval_normals[:,0] + dCdy_interpolated_eval*eval_normals[:,1] + dCdz_interpolated_eval*eval_normals[:,2] # note that this leakage doesn't account for wind
+
+        leakages_Ch = M_eval @ alpha
+        leakages_new = leakages_Ch + leakages_Cp
+        print(f'relative RMSE: {norm(leakages_new)/norm(leakages_Cp)}')
+        print(f'denominator: {norm(leakages_Cp)}')
         return alpha, Ch, leakages_new, leakages_Cp
     else: 
         return alpha, Ch, 0, 0
@@ -587,11 +835,12 @@ def get_C_int(Cp,
         nnv,AtA_invAt,
         MinttMintinvMintt,
         interior_mask,
-        G_mat_int):
+        G_mat_int,
+        solve_method):
     dim = (len(Cp),len(Cp[0]),len(Cp[0,0]))
     Ny,Nz,Nx = dim
 
-    y_int = triquad_interp(Cp,nnv,AtA_invAt)
+    y_int = triquad_interp(Cp,nnv,AtA_invAt,solve_method)
     alpha_int = MinttMintinvMintt @ y_int
     Ch = (G_mat_int @ alpha_int)*(interior_mask)
     Ch = np.reshape(Ch, (Ny,Nz,Nx))
@@ -710,3 +959,33 @@ def prefactor_block_ABCDtrans(M,N,Pmn,Qmn,k1,k2,gradk1,gradk2,shape_params):
     # ABCDtrans_inv = splu(block_ABCDtrans)
     ABCDtrans_pinv = pinv(block_ABCDtrans.toarray())
     return ABCDtrans_pinv
+
+def get_interp_matrix(surface_points, nnv_coord, interp_type, solve_method):
+        if interp_type == 'quadratic':
+            interp_nn = 27
+            nterms = 27
+            order = 3
+        elif interp_type == 'linear':
+            interp_nn = 8
+            nterms = 8
+            order = 2
+        nnv_coord = nnv_coord[:,:nterms,:]
+        big_A = np.zeros((interp_nn*len(surface_points), nterms*len(surface_points)))
+        Xs = nnv_coord - surface_points[:,np.newaxis,:] # Xs[i,j,k] = (nnv[i,j] - surface_points[i])[k]
+        Y = np.zeros((len(surface_points), interp_nn, nterms)) # Y[i,j,k] = (nnv_coord[i,j]-surface_point[i])[0]**(k%3) * (nnv_coord[i,j]-surface_point[i])[0]**((k//3)%3) * (nnv_coord[i,j]-surface_point[i])[0]**(k//9)
+        for k in np.arange(nterms):
+            Y[:,:,k] = Xs[:,:,0]**(k%order) * Xs[:,:,1]**((k//order)%order) * Xs[:,:,2]**(k//(order**2))
+        
+        row_idxs = np.repeat(np.arange(len(surface_points))*interp_nn, nterms)
+        col_idxs = np.arange(nterms*len(surface_points))
+        for j in np.arange(interp_nn):
+            big_A[row_idxs + j, col_idxs] = Y[:,j,:].reshape((-1))
+    
+        ### these 3 lines are the slow ones
+        if solve_method == 'invert':
+            AtA_inv = np.linalg.pinv(big_A.transpose() @ big_A)
+            A_t = big_A.transpose()
+            AtA_invAt = AtA_inv @ A_t
+            return AtA_invAt
+        elif solve_method == 'lsqr':
+            return sparse.csc_matrix(big_A)

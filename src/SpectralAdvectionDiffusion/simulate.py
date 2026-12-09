@@ -18,6 +18,7 @@ else:
     from scipy.sparse.linalg import splu
     from scipy import sparse
     from scipy import linalg as la
+norm = np.linalg.norm
 
 class simulate:
     def __init__(
@@ -69,6 +70,9 @@ class simulate:
     interior_extension_function,
     use_int,
     surface_interp_type,
+    solve_method,
+    svd_thresh,
+    max_dist_thresh,
 
     # boundary parameters
     boundary_threshold,
@@ -98,7 +102,20 @@ class simulate:
         self.Y,self.Z,self.X = np.meshgrid(self.yy,self.zz,self.xx, indexing='ij')
         dim = np.shape(self.Y)
         self.shape = dim
-        self.total_grid_pts = dim[0]*dim[1]*dim[2]
+        self.grid_pts = np.stack([self.X.ravel(), self.Y.ravel(), self.Z.ravel()], axis=1)
+        self.total_grid_pts = len(self.grid_pts)
+        self.Lx = Lx
+        self.Ly = Ly
+        self.Lz = Lz
+        print(f'number of cell centers: {len(wind_data_points)}')
+        if interpolate_wind_from_data:
+            # truncate cell centers to save data
+            idxs = np.where(
+                (wind_data_points[:,0] > 0 - dx) & (wind_data_points[:,0] < Lx + dx) & (wind_data_points[:,1] > 0 - dx) & (wind_data_points[:,1] < Ly + dx) & (wind_data_points[:,2] > 0 - dx) & (wind_data_points[:,2] < Lz + dx)
+            )[0]
+            wind_data_points = wind_data_points[idxs]
+            wind_data_values = wind_data_values[idxs]
+        print(f'number of cell centers: {len(wind_data_points)}')
         print(f'grid shape: {np.shape(self.X)}, total grid points: {self.total_grid_pts}')
         if self.total_grid_pts > 500000:
             print(f'WARNING: TOTAL GRID POINTS EXCEEDS 500,000. MALOC ERROR EXPECTED.')
@@ -138,22 +155,24 @@ class simulate:
         if wind_only or not obstacle:
             use_int = False
 
+        if not obstacle:
+            interpolate_wind_from_data = 0
+
         if not interpolate_wind_from_data:
             wind_data_points = None
             wind_data_values = None
 
-        if surface_interp_type == 'linear':
-            interp_nn = 8 # minimum value for a fully determined linear system in 3D
-        elif surface_interp_type == 'quadratic':
-            interp_nn = 27 # minimum value for a fully determined quadratic system in 3D
-            
+        self.Ch_support_thresh = 1e-16 # this is HARDCODED for now
         if D>0:
-            self.lambdasq = 1/D/self.dt # used for solving at step 1
+            
             if timestepper == 'SBDF':
+                self.lambdasq = 1/D/self.dt # used for solving at step 1
                 self.alphasq = (gamma+.5)/(self.dt*(D*(gamma+c/2))) # used in steps n > 1
             elif timestepper == 'RK3':
+                self.lambdasq = 2/(D*dt) # used for solving at step 1
                 self.alphasq = 2/(D*dt)
 
+            start = time.time()
             self.SIMat = SecondIntegralMatrix(self.Nz)
             self.SIMat_arr = self.SIMat[0:self.Nz,:].toarray()
 
@@ -165,27 +184,20 @@ class simulate:
             self.alpha_k = np.repeat(np.array([self.alphasq]), self.Nx*self.Ny).reshape((self.Nx,self.Ny)) + ((self.kk**2)[:,np.newaxis] + (self.ll**2)[np.newaxis, :])
 
             H = Lz/2
-            print('factoring integral matrices...')
-            start = time.time()
-
             SIDiag = g_block_diag([sparse.coo_matrix(self.SIMat[0:self.Nz,0:self.Nz])]*self.Nx*self.Ny, format='csc')
             bigA0 = sparse.diags(np.ones(self.Ny*self.Nx*self.Nz), dtype=complex) - H**2 * sparse.diags(np.repeat(self.lambda_k.transpose().reshape((-1)),self.Nz)) @ SIDiag
             bigAn = sparse.diags(np.ones(self.Ny*self.Nx*self.Nz), dtype=complex) - H**2 * sparse.diags(np.repeat(self.alpha_k.transpose().reshape((-1)),self.Nz)) @ SIDiag
             bigA0 = sparse.csc_matrix(bigA0)
             bigAn = sparse.csc_matrix(bigAn)
-            print(f'time: {time.time()-start}')
+            print(f'time to factor integral matrices: {time.time()-start}')
             # print(f'err in bigAs: {np.sqrt((bigA0_old - bigA0).power(2).sum())}')
 
             self.bigAinv0 = splu(bigA0)
             self.bigAinvn = splu(bigAn)
 
-            print('factoring boundary condition matrices...')
-
+            start = time.time()
             BCs = BCRows(self.Nz)
             self.BCs = BCs
-            
-            start = time.time()
-
             lambda_k_long = np.transpose(self.lambda_k).ravel()
             alpha_k_long = np.transpose(self.alpha_k).ravel()
             k0_bool = lambda_k_long != 0
@@ -214,12 +226,15 @@ class simulate:
             self.big_M1_solven = self.bigAinvn.solve(bigBn.toarray())
             self.bigM10 = self.block_C0 @ self.big_M1_solve0 - bigBC20[:,self.Nz:(self.Nz+2)]
             self.bigM1n = self.block_Cn @ self.big_M1_solven - bigBC2n[:,self.Nz:(self.Nz+2)]
-            print(f'time: {time.time() - start}')
+            print(f'time to factor boundary condition matrices: {time.time() - start}')
 
+        start = time.time()
         self.get_mfs_pts(shape_params, Nb_conc, Ns_conc_ratio, Ns_wind_int_ratio, Ns_conc_int_ratio, rs_conc, rs_conc_int, Nb_wind, Ns_wind_ratio, rs_wind, rs_wind_int, obstacle) # just sets the arrays as instance variables
         self.get_eval_pts(shape_params, Nb_conc_eval, obstacle)
+        self.get_Ch_masks(obstacle)
+        print(f'time to get mfs points/eval points/ Ch masks: {time.time() - start}')
 
-        self.grid_pts = np.stack([self.X.ravel(), self.Y.ravel(), self.Z.ravel()], axis=1)
+        
         if not obstacle:
             self.surface_points = np.array([0])
             self.surface_points_wind = np.array([0])
@@ -235,9 +250,12 @@ class simulate:
         
         self.Ux,self.Uy,self.Uz,self.alpha_wind = get_wind_field(self.xx,self.yy,self.zz,self.grid_pts,self.interior_mask,uinf,shape_params,
                                                     self.surface_points_wind, self.source_points_wind, self.source_points_int_wind, z0, z_msr, obstacle,
-                                                    interpolate_wind_from_data, wind_data_points, wind_data_values)
-        self.Umax = np.max(norm(np.stack([self.Ux,self.Uy,self.Uz],axis=3),axis=3))
-        print(f'CFL condition (dt*umax/dx): {self.dt*self.Umax/dx}')
+                                                    interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh)
+        self.Umax = np.max(norm(np.stack([self.Ux.ravel(),self.Uy.ravel(),self.Uz.ravel()],axis=1),axis=1))
+        print(f'CFL condition (dt*umax/dx): {self.dt*self.Umax/dx}, Umax = {self.Umax}')
+        u_amax = np.argmax(norm(np.stack([self.Ux.ravel(),self.Uy.ravel(),self.Uz.ravel()],axis=1),axis=1))
+        u_pointmax = self.grid_pts[u_amax]
+        print(f'where Umax: x = {u_pointmax}, idx={u_amax}')
 
         # # plot surface/source points in 3d
         # fig = plt.figure()
@@ -254,6 +272,8 @@ class simulate:
         # X_slice = self.X[y_idx,:,:]
         # Z_slice = self.Z[y_idx,:,:]
         # plt.quiver(X_slice.get(), Z_slice.get() , Ux_slice.get(), Uz_slice.get())
+        # ax = plt.gca()
+        # ax.set_aspect('equal')
         # plt.show()
 
         # # plot arrows (in x-y axis)
@@ -262,6 +282,10 @@ class simulate:
         # Uy_slice = self.Uy[:,z_idx,:]
         # X_slice = self.X[:,z_idx,:]
         # Y_slice = self.Y[:,z_idx,:]
+        # plt.quiver(X_slice.get(), Y_slice.get() , Ux_slice.get(), Uy_slice.get())
+        # ax = plt.gca()
+        # ax.set_aspect('equal')
+        # plt.show()
 
         # Unorms = np.linalg.norm(np.stack([Ux_slice, Uy_slice],axis=2), axis=2)
         # plt.pcolor(X_slice.get(), Y_slice.get(), Unorms.get())
@@ -298,54 +322,46 @@ class simulate:
         self.use_int = use_int
         
         if obstacle:
-            G_mat = get_G_conc_mat(self.grid_pts, self.source_points, self.alphasq) # use this for computing Ch on domain
-            self.G_mat = sparsify_matrix(G_mat, threshold)
+            start = time.time()
+            Ns = len(self.source_points)
+
+            # get the matrix G_mat to evaluate Ch on grid points. This uses the mask calculated with get_Ch_masks
+            grid_points_Ch_value = self.grid_pts[self.Ch_value_support_idxs]
+            G_mat_dense = get_G_conc_mat(grid_points_Ch_value, self.source_points, self.alphasq) # use this for computing Ch on domain
+            R = np.repeat(self.Ch_value_support_idxs,Ns)
+            C = np.tile(np.arange(Ns),len(self.Ch_value_support_idxs))
+            self.G_mat = sparse.csr_matrix((G_mat_dense.ravel(), (R,C)), shape=(self.total_grid_pts, Ns)) #uncomment
             if not self.G_mat.sum():
                 print(f'WARNING: G_mat used for Ch is zero.')
-
-            # fig = plt.figure()
-            # ax = fig.add_subplot(projection='3d')
-            # ax.scatter(self.surface_points[:,0].get(),self.surface_points[:,1].get(),self.surface_points[:,2].get(), color='blue')
-            # ax.scatter(self.source_points_int[:,0].get(),self.source_points_int[:,1].get(),self.source_points_int[:,2].get(), color='red')
-            # plt.show()
-
             self.M = precompute_mfs_matrices(self.source_points, self.surface_points, self.alphasq, shape_params)
+            print(f'cond number of M: {np.linalg.cond(self.M)}')
             self.M_eval = precompute_mfs_matrices(self.source_points, self.eval_pts, self.alphasq, shape_params)
-            print(f'sqrt(alphasq): {np.sqrt(self.alphasq)}')
+            if np.sqrt(self.alphasq)*dx < 5.0:
+                print(f'WARNING: lambda*dx = {np.sqrt(self.alphasq)*dx} < 5.0, instability expected.')
+            print(f'lambda: {np.sqrt(self.alphasq)} lambda*dx: {np.sqrt(self.alphasq)*dx}')
             self.MtMinvMt = np.linalg.pinv(self.M.transpose() @ self.M) @ self.M.transpose()
-            print('factored MFS mats')
+            print(f'time to get Gmat and factor M: {time.time()-start}')
 
-        if obstacle:
-            print(f'factoring MFS matrices...')
             start = time.time()
-
             self.normals_conc = get_normal_arr(self.surface_points,shape_params)
-            self.nnv = get_27_nearest_vec(self.surface_points,self.grid_pts,self.interior_mask,self.Nx,self.Nz,interp_nn)
-            self.nnv_coord = np.zeros(np.shape(self.nnv))
-            self.nnv_coord[:,:,0] = self.xx[self.nnv[:,:,2]]
-            self.nnv_coord[:,:,1] = self.yy[self.nnv[:,:,0]]
-            self.nnv_coord[:,:,2] = self.zz[self.nnv[:,:,1]]
-
             self.normals_conc_eval = get_normal_arr(self.eval_pts,shape_params)
-            self.nnv_eval = get_27_nearest_vec(self.eval_pts,self.grid_pts,self.interior_mask,self.Nx,self.Nz,interp_nn)
-            self.nnv_coord_eval = np.zeros(np.shape(self.nnv_eval))
-            self.nnv_coord_eval[:,:,0] = self.xx[self.nnv_eval[:,:,2]]
-            self.nnv_coord_eval[:,:,1] = self.yy[self.nnv_eval[:,:,0]]
-            self.nnv_coord_eval[:,:,2] = self.zz[self.nnv_eval[:,:,1]]
-            print('got interp_nn-vectors')
+            self.nnv_coord_full,self.nnv_full = get_nnv_coord(self.surface_points,self.grid_pts,self.xx,self.yy,self.zz,self.interior_mask)
+            self.nnv_coord_full_eval,self.nnv_full_eval = get_nnv_coord(self.eval_pts,self.grid_pts,self.xx,self.yy,self.zz,self.interior_mask)
+            print(f'time to get interp_nn vectors: {time.time()-start}')
 
-            self.dGdx,self.dGdy,self.dGdz = gradG_conc(self.grid_pts,self.source_points,np.sqrt(self.alphasq))
-            self.dGdx = self.dGdx * (~self.interior_mask)[:,np.newaxis]
-            self.dGdy = self.dGdy * (~self.interior_mask)[:,np.newaxis]
-            self.dGdz = self.dGdz * (~self.interior_mask)[:,np.newaxis]
-            self.dGdx = sparsify_matrix(self.dGdx, threshold)
-            self.dGdy = sparsify_matrix(self.dGdy, threshold)
-            self.dGdz = sparsify_matrix(self.dGdz, threshold)
-            
-
+            start = time.time()
+            grid_points_Ch_deriv = self.grid_pts[self.Ch_deriv_support_idxs]
+            dGdx_dense, dGdy_dense, dGdz_dense = gradG_conc(grid_points_Ch_deriv,self.source_points,np.sqrt(self.alphasq))
+            R = np.repeat(self.Ch_deriv_support_idxs,Ns)
+            C = np.tile(np.arange(Ns),len(self.Ch_deriv_support_idxs))
+            self.dGdx = sparse.csr_matrix((dGdx_dense.ravel(), (R,C)), shape=(self.total_grid_pts, Ns))
+            self.dGdy = sparse.csr_matrix((dGdy_dense.ravel(), (R,C)), shape=(self.total_grid_pts, Ns))
+            self.dGdz = sparse.csr_matrix((dGdz_dense.ravel(), (R,C)), shape=(self.total_grid_pts, Ns))
+            print(f'time to get dGdx and such: {time.time()-start}')
             self.dGdx_int = 0; self.dGdy_int = 0; self.dGdz_int = 0
 
             # now, set up for interior solution.
+            start = time.time()
             if use_int == 'axisymmetric':
                 if interior_extension_function[0]==1:
                     ## Gaussian FSs
@@ -396,13 +412,17 @@ class simulate:
                 self.M_integer = M_integer
                 self.N_integer = N_integer
                 self.surface_points_int,self.source_points_int = get_axisymmetric_mfs_points(M_integer,N_integer,rs_ratio,shape_params,rotate_Qmn=0)
-                self.dGdx_int,self.dGdy_int,self.dGdz_int = gradG_conc_int(self.grid_pts,self.source_points_int,sigma)
-                self.dGdx_int = self.dGdx_int * (self.interior_mask)[:,np.newaxis]
-                self.dGdy_int = self.dGdy_int * (self.interior_mask)[:,np.newaxis]
-                self.dGdz_int = self.dGdz_int * (self.interior_mask)[:,np.newaxis]
-                self.dGdx_int = sparsify_matrix(self.dGdx_int, threshold)
-                self.dGdy_int = sparsify_matrix(self.dGdy_int, threshold)
-                self.dGdz_int = sparsify_matrix(self.dGdz_int, threshold)
+
+                if use_int == 'nonsymmetric':
+                    self.dGdx_int,self.dGdy_int,self.dGdz_int = gradG_conc_int(self.grid_pts,self.source_points_int,sigma)
+                    self.dGdx_int = self.dGdx_int * (self.interior_mask)[:,np.newaxis]
+                    self.dGdy_int = self.dGdy_int * (self.interior_mask)[:,np.newaxis]
+                    self.dGdz_int = self.dGdz_int * (self.interior_mask)[:,np.newaxis]
+                    self.dGdx_int = sparsify_matrix(self.dGdx_int, threshold)
+                    self.dGdy_int = sparsify_matrix(self.dGdy_int, threshold)
+                    self.dGdz_int = sparsify_matrix(self.dGdz_int, threshold)
+                else:
+                    self.dGdx_int,self.dGdy_int,self.dGdz_int = np.zeros(3)
                 normals_int = get_normal_arr(self.surface_points_int,shape_params)
                 self.G_mat_surface = get_G_conc_mat(self.surface_points_int, self.source_points, self.alphasq) # use this for computing Ch on the surface, which is needed for interior solve.
                 self.dGdn_mat_surface = get_dGdn_conc_mat(self.surface_points_int, self.source_points, self.alphasq, normals_int) # use this for computing dCh/dn on the surface, which is needed for interior solve.
@@ -428,6 +448,7 @@ class simulate:
             elif not use_int:
                 self.G_mat_int = 0
                 self.MinttMintinvMintt = 0
+            
 
             if use_deriv_for_int:
                 self.dGdx_mat_surface, self.dGdy_mat_surface, self.dGdz_mat_surface = gradG_conc(self.surface_points,self.source_points,np.sqrt(self.alphasq)) # these are needed for y_int
@@ -435,87 +456,24 @@ class simulate:
                 self.dGdx_mat_surface = 0
                 self.dGdy_mat_surface = 0
                 self.dGdz_mat_surface = 0
-            print('got gradG mats')
+            print(f'time to setup interior matrices: {time.time()-start}')
 
             # prefactor mats for tri-quadratic interpolation
-            print('getting AtA_invAt...')
-            if surface_interp_type == 'quadratic':
-                big_A = np.zeros((interp_nn*len(self.surface_points), 27*len(self.surface_points)))
-                Xs = self.nnv_coord - self.surface_points[:,np.newaxis,:] # Xs[i,j,k] = (nnv[i,j] - surface_points[i])[k]
-                Y = np.zeros((len(self.surface_points), interp_nn, 27)) # Y[i,j,k] = (nnv_coord[i,j]-surface_point[i])[0]**(k%3) * (nnv_coord[i,j]-surface_point[i])[0]**((k//3)%3) * (nnv_coord[i,j]-surface_point[i])[0]**(k//9)
-                for k in np.arange(27):
-                    Y[:,:,k] = Xs[:,:,0]**(k%3) * Xs[:,:,1]**((k//3)%3) * Xs[:,:,2]**(k//9)
-                
-                row_idxs = np.repeat(np.arange(len(self.surface_points))*interp_nn, 27)
-                col_idxs = np.arange(27*len(self.surface_points))
-                for j in np.arange(interp_nn):
-                    big_A[row_idxs + j, col_idxs] = Y[:,j,:].reshape((-1))
+            start = time.time()
+            exps = get_interp_exponents(surface_interp_type)
+            nterms = len(exps)
+            interp_nn_initial = 0
+            self.Vinv, self.Gx, self.Gy, self.Gz, self.interp_nn = get_interp_matrices(self.surface_points, self.nnv_coord_full, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
+            self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval, self.interp_nn_eval = get_interp_matrices(self.eval_pts, self.nnv_coord_full_eval, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
+            self.nnv = self.nnv_full[:,:self.interp_nn,:]
+            self.nnv_eval = self.nnv_full_eval[:,:self.interp_nn_eval,:]
 
-                ### these 3 lines are the slow ones
-                AtA_inv = np.linalg.pinv(big_A.transpose() @ big_A)
-                A_t = big_A.transpose()
-                self.AtA_invAt = AtA_inv @ A_t
-
-                # do the same thing for the eval points, if they're different.
-                if len(self.surface_points) != len(self.eval_pts):
-                    big_A = np.zeros((interp_nn*len(self.eval_pts), 27*len(self.eval_pts)))
-                    Xs = self.nnv_coord_eval - self.eval_pts[:,np.newaxis,:] # Xs[i,j,k] = (nnv[i,j] - eval_pts[i])[k]
-                    Y = np.zeros((len(self.eval_pts), interp_nn, 27)) # Y[i,j,k] = (nnv_coord[i,j]-eval_pts[i])[0]**(k%3) * (nnv_coord[i,j]-eval_pts[i])[0]**((k//3)%3) * (nnv_coord[i,j]-eval_pts[i])[0]**(k//9)
-                    for k in np.arange(27):
-                        Y[:,:,k] = Xs[:,:,0]**(k%3) * Xs[:,:,1]**((k//3)%3) * Xs[:,:,2]**(k//9)
-                    row_idxs = np.repeat(np.arange(len(self.eval_pts))*interp_nn, 27)
-                    col_idxs = np.arange(27*len(self.eval_pts))
-                    for j in np.arange(interp_nn):
-                        big_A[row_idxs + j, col_idxs] = Y[:,j,:].reshape((-1))
-
-                    ### these 3 lines are the slow ones
-                    AtA_inv = np.linalg.pinv(big_A.transpose() @ big_A)
-                    A_t = big_A.transpose()
-                    self.AtA_invAt_eval = AtA_inv @ A_t
-                else:
-                    self.AtA_invAt_eval = self.AtA_invAt
-            elif surface_interp_type == 'linear':
-                big_A = np.zeros((interp_nn*len(self.surface_points), 8*len(self.surface_points)))
-                Xs = self.nnv_coord - self.surface_points[:,np.newaxis,:] # Xs[i,j,k] = (nnv[i,j] - surface_points[i])[k]
-                Y = np.zeros((len(self.surface_points), interp_nn, 8)) # Y[i,j,k] = (nnv_coord[i,j]-surface_point[i])[0]**(k%2) * (nnv_coord[i,j]-surface_point[i])[0]**((k//2)%2) * (nnv_coord[i,j]-surface_point[i])[0]**(k//4)
-                for k in np.arange(8):
-                    Y[:,:,k] = Xs[:,:,0]**(k%2) * Xs[:,:,1]**((k//2)%2) * Xs[:,:,2]**(k//4)
-                row_idxs = np.repeat(np.arange(len(self.surface_points))*interp_nn, 8)
-                col_idxs = np.arange(8*len(self.surface_points))
-                for j in np.arange(interp_nn):
-                    big_A[row_idxs + j, col_idxs] = Y[:,j,:].reshape((-1))
-                ### these 3 lines are the slow ones
-                AtA_inv = np.linalg.pinv(big_A.transpose() @ big_A)
-                A_t = big_A.transpose()
-                self.AtA_invAt = AtA_inv @ A_t
-                if len(self.surface_points) != len(self.eval_pts):
-                    big_A = np.zeros((interp_nn*len(self.eval_pts), 8*len(self.eval_pts)))
-                    Xs = self.nnv_coord_eval - self.eval_pts[:,np.newaxis,:] # Xs[i,j,k] = (nnv[i,j] - eval_pts[i])[k]
-                    Y = np.zeros((len(self.eval_pts), interp_nn, 8)) # Y[i,j,k] = (nnv_coord[i,j]-surface_point[i])[0]**(k%2) * (nnv_coord[i,j]-surface_point[i])[0]**((k//2)%2) * (nnv_coord[i,j]-surface_point[i])[0]**(k//4)
-                    for k in np.arange(8):
-                        Y[:,:,k] = Xs[:,:,0]**(k%2) * Xs[:,:,1]**((k//2)%2) * Xs[:,:,2]**(k//4)
-                    row_idxs = np.repeat(np.arange(len(self.eval_pts))*interp_nn, 8)
-                    col_idxs = np.arange(8*len(self.eval_pts))
-                    for j in np.arange(interp_nn):
-                        big_A[row_idxs + j, col_idxs] = Y[:,j,:].reshape((-1))
-                    ### these 3 lines are the slow ones
-                    AtA_inv = np.linalg.pinv(big_A.transpose() @ big_A)
-                    A_t = big_A.transpose()
-                    self.AtA_invAt_eval = AtA_inv @ A_t
-                else:
-                    self.AtA_invAt_eval = self.AtA_invAt
-            
-            print(f'factored triquad mats. shape AtA_invAt, AtA_invAt_eval: {np.shape(self.AtA_invAt)}, {np.shape(self.AtA_invAt_eval)}')
-
-            print(f'time: {time.time() - start}')
+            print(f'time to get surface interpolation matrices: {time.time() - start}')
         else:
             self.dGdx,self.dGdy,self.dGdz,self.dGdx_int,self.dGdy_int,self.dGdz_int = np.zeros(6)
 
         self.sigma = sigma
         self.rs_conc = rs_conc
-        self.Lx = Lx
-        self.Ly = Ly
-        self.Lz = Lz
         self.shape_params = shape_params
         self.obstacle = obstacle
         self.gamma = gamma
@@ -537,6 +495,7 @@ class simulate:
         self.timestepper = timestepper
         self.use_deriv_for_int = use_deriv_for_int
         self.interpolate_wind_from_data = interpolate_wind_from_data
+        self.solve_method = solve_method
         
         # print(f'np.sqrt(alphasq): {np.sqrt(self.alphasq)}')
 
@@ -553,6 +512,8 @@ class simulate:
             rhs_plots = np.zeros((self.Ny, self.Nz, self.Nx, n_plots))
             alphas = np.zeros((len(self.source_points), n_plots))
             timestep_vals = np.zeros(n_plots)
+        leakages = np.array([])
+        leakages_times = np.array([])
         print('starting sim ...')
         self.source_location = source_location
         self.source_type = source_type
@@ -565,12 +526,15 @@ class simulate:
             self.S0 = get_initial(self.X,self.Y,self.Z,self.Lx,self.Ly,source_location,source_spread,self.n_copies) # this shouldn't be multiplied by anything
             self.Sn = self.S0
             self.C_initial = 0*self.Sn
-        for n in np.arange(self.nsteps):
-
-            if n and not (n % 100):
+        for n in np.arange(self.nsteps): # main loop
+            ## logic for if we should see leakage evals
+            if n and not (n % 25) or (n==(self.nsteps-1)): # fix this for dynamic leakage evaluation
                 self.evaluate = True
             else:
                 self.evaluate = False
+            if self.evaluate:
+                print(f'time: {n*self.dt}')
+
             if n == 0:
                 self.C = self.C_initial
                 Cp = self.C
@@ -597,7 +561,6 @@ class simulate:
                     self.pts_per_area = 0
                 Ch = 0*Cp
                 self.rhs = 0*Cp
-
             if plotting:
                 if n % plotting == 0:
                     C_plots[:,:,:,n//plotting] = self.C
@@ -639,6 +602,9 @@ class simulate:
             else:
                 if (self.obstacle) and (not self.wind_only):
                     alpha, Ch, leakages_new, leakages_Cp = self.get_Ch_method(Cp)
+                    if self.evaluate:
+                        leakages = np.append(leakages,norm(leakages_new)/norm(leakages_Cp))
+                        leakages_times = np.append(leakages_times,n*self.dt)
                 elif self.wind_only:
                     alpha = np.zeros(len(self.source_points))
                     alpha_int = np.zeros(len(self.source_points_int))
@@ -738,6 +704,9 @@ class simulate:
                 np.save(f'./data/plots/{self.sim_date}/source_points',self.source_points.get())
                 np.save(f'./data/plots/{self.sim_date}/source_points_wind',self.source_points_wind.get())
                 np.save(f'./data/plots/{self.sim_date}/alphas',alphas.get())
+                np.save(f'./data/plots/{self.sim_date}/source_location',self.source_location.get())
+                np.save(f'./data/plots/{self.sim_date}/leakages',leakages.get())
+                np.save(f'./data/plots/{self.sim_date}/leakages_times',leakages_times.get())
                 if self.obstacle and not self.interpolate_wind_from_data:
                     np.save(f'./data/plots/{self.sim_date}/alpha_wind',self.alpha_wind.get())
                 else:
@@ -765,6 +734,9 @@ class simulate:
                 np.save(f'./data/plots/{self.sim_date}/source_points',self.source_points)
                 np.save(f'./data/plots/{self.sim_date}/source_points_wind',self.source_points_wind)
                 np.save(f'./data/plots/{self.sim_date}/alphas',alphas)
+                np.save(f'./data/plots/{self.sim_date}/source_location',self.source_location)
+                np.save(f'./data/plots/{self.sim_date}/leakages',leakages)
+                np.save(f'./data/plots/{self.sim_date}/leakages_times',leakages_times)
                 np.save(f'./data/plots/{self.sim_date}/alpha_wind',self.alpha_wind)
                 np.save(f'./data/plots/{self.sim_date}/pts_per_area',self.pts_per_area)
                 np.save(f'./data/plots/{self.sim_date}/Umax',self.Umax)
@@ -909,12 +881,12 @@ class simulate:
         C,
         self.surface_points,
         self.ik,self.il,self.Dcheb,
-        self.nnv,self.AtA_invAt,
+        self.nnv,self.Vinv,self.Gx,self.Gy,self.Gz,
         self.shape_params,self.normals_conc,
         self.MtMinvMt,
-        self.interior_mask,
+        self.interior_mask,self.solve_method,
         self.G_mat,
-        evaluate=self.evaluate, M=self.M, M_eval=self.M_eval, eval_pts=self.eval_pts, nnv_eval=self.nnv_eval, AtA_invAt_eval=self.AtA_invAt_eval,
+        self.evaluate, self.M, self.M_eval, self.eval_pts, self.nnv_eval, self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval,
         )
     
     def get_C_int_method(self,C):
@@ -1085,3 +1057,31 @@ class simulate:
             print(maxc, np.max(slicey2))
 
         return boundary_flag_x, boundary_flag_y
+
+    def get_Ch_masks(self, obstacle):
+        # first, get a sphere containing source pts, defined by x0, r0.
+        if obstacle:
+            grid_pts = self.grid_pts
+            source_points = self.source_points
+            t = self.Ch_support_thresh
+            x0 = np.array([np.mean(source_points[:,0]),np.mean(source_points[:,1]),np.mean(source_points[:,2])])
+            dists_source = np.sqrt(((source_points - x0)**2).sum(axis=1))
+            r0 = np.max(dists_source)
+
+            # next, calculate max distances from a source point where the fund. soln. or its derivative have support.
+            lam = np.min(np.array([self.alphasq, self.lambdasq]))**.5
+            r_value = get_r_val(lam,t)
+            # starting_guess = np.max(np.array([self.Lx,self.Ly,self.Lz]))
+            starting_guess = r_value
+            thresh = 1e-08 # convergence criteria for Newton's method is HARDCODED for now.
+            r_deriv = get_r_deriv(lam, t, starting_guess, thresh)
+            r2_value = r0 + r_value
+            r2_deriv = r0 + r_deriv
+            print(f'masking Ch: r0: {r0}, r2_value: {r2_value}, r2_deriv: {r2_deriv}')
+
+            # now, apply mask to grid points based on distance from the centroid of the source pts (which is x0)
+            dists_grid = np.sqrt(((grid_pts - x0)**2).sum(axis=1))
+            self.Ch_value_support_idxs = np.where(dists_grid<r2_value)[0]
+            self.Ch_deriv_support_idxs = np.where(dists_grid<r2_deriv)[0]
+
+

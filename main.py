@@ -8,6 +8,8 @@ import time
 sys.path.append('../src/')
 from SpectralAdvectionDiffusion import *
 from matplotlib import pyplot as plt
+import pandas as pd
+import Ofpp
 
 
 # for snakeviz:
@@ -20,10 +22,9 @@ from matplotlib import pyplot as plt
 
 ## parameters ##
 uinf = np.array([6,0,0])
-# stop_time = 20/uinf[0]
-stop_time = .1
+stop_time = 10 # for cfd comp
+# stop_time = 4 # for leakage comp
 timestepper = 'RK3' # supposedly the more stable one
-# timestepper = 'SBDF'
 
 # Plotting parameters
 plotting = None # defined below
@@ -31,63 +32,75 @@ plotting = None # defined below
 # General MFS parameters
 wind_only = False
 
-# grid setup
-dx = 1.0
-# Lx = 120
-Lx = 28
-# Ly = 24
-Ly = 12
-Lz = 12
+## grid setup
+dx = .5
+Lx = 16 # for leakage tests
+Ly = 8
+Lz = 16
 stop_time = stop_time
-nsteps_per_second = 200
-D = 1
+nsteps_per_second = 25
+D = .25
 gamma = 1
 c = 0
 
 # initial conditions for C
-source_location = np.array([6,Ly/2,4])
+source_location = np.array([4,Ly/2,2])
 source_spread = .5 # seems like stability also depends on source spread.
 source_type = 'puff'
 n_copies = 10
 
 # obstacle parameters
-obstacle = False
-shape_params = np.array([14,Ly/2,4,2,1])
+obstacle = True
+shape_params = np.array([12,Ly/2,4,2,1])
 
 # wind MFS parameters
 uinf = uinf # wind in x,y,z direction. Wind in z must be 0.
-rs_wind = shape_params[3]-.8 # only gonna work if r > 1.0
+rs_wind = shape_params[3]-1.2
 rs_wind_int = shape_params[3]+.2
 Nb_wind = 328
 Ns_wind_ratio = 3/6
 Ns_wind_int_ratio = 3/6
-z0 = 0.01
+z0 = 0
 z_msr = 2.4
-interpolate_wind_from_data = False
-wind_data_points = None
-wind_data_values = None
+
+# parameters that control getting the CFD windfield data
+## currently doesn't work if obstacle = false
+interpolate_wind_from_data = 0 # if this is 0, use potential flow
+wind_data_points_pathstr = 'C:/Users/sedox/OneDrive/Documents/silo_condensed/system/CellCenters1.csv'
+wind_data_values_pathstr = f'C:/Users/sedox/OneDrive/Documents/silo_condensed/{uinf[0]}/U'
+wind_data_points = pd.read_csv(wind_data_points_pathstr)
+wind_data_points = wind_data_points[['Result_0', 'Result_1', 'Result_2']].to_numpy()
+wind_data_points = np.array(wind_data_points) + np.array([shape_params[0], shape_params[1], shape_params[0]*0])
+wind_data_values = Ofpp.parse_internal_field(wind_data_values_pathstr)
+wind_data_values = np.array(wind_data_values)
 
 # concentration MFS parameters
-rs_conc = shape_params[3]-0.6
-Nb_conc = 144
+rs_conc = shape_params[3]-0.8
+Nb_conc = 564
 Ns_conc_ratio = 3/6
-Ns_conc_int_ratio = 3/6
+Ns_conc_int_ratio = 0 # should do nothing, if using axisymmetric.
+surface_interp_type = 2 # 1 = linear, 2 = quadratic, ...
+solve_method = 'lsqr' # i don't remember what this was supposed to do
+svd_thresh = 1e-08
+max_dist_thresh = 4*dx
 
 # interior extension for homogeneous concentration solution
-sigma = 1. # this is for interior solution, not source spread
+sigma = None # this is for interior solution, not source spread
 Nb_conc_int = 12
 threshold = 1e-16
 use_deriv_for_int = False
 interior_extension_function = np.array([1,.3,.2]) # interior_extension_function[0] = 0 for biharmonic, 1 for gaussian.
-rs_conc_int = shape_params[3] # remember to change this based on interior function.
+rs_conc_int = 1 # should do nothing, if using axisymmetric?
 rs_ratio = 0.9 # used for calculating axisymmetric MFS points
-# use_int = 'axisymmetric'
-use_int = False
+use_int = 'axisymmetric'
 
 # boundary parameters
 boundary_threshold = 1
 
-plotting = int(nsteps_per_second/5) # 1 per second
+# diagnostic parameters
+Nb_conc_eval = 1038
+
+plotting = int(nsteps_per_second/5) # 5 per second
 
 h = simulate(
     gpu,
@@ -135,9 +148,16 @@ h = simulate(
     use_deriv_for_int,
     interior_extension_function,
     use_int,
+    surface_interp_type,
+    solve_method,
+    svd_thresh,
+    max_dist_thresh,
 
     # boundary parameters
     boundary_threshold,
+
+    # diagnostic parameters
+    Nb_conc_eval,
 
     wind_only
     )
