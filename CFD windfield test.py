@@ -11,7 +11,6 @@ from matplotlib import pyplot as plt
 import pandas as pd
 import Ofpp
 
-
 # for snakeviz:
     # run this only once:
     #   python -m cProfile -o output.prof script.py
@@ -22,7 +21,7 @@ import Ofpp
 
 ## parameters ##
 uinf = np.array([6,0,0])
-stop_time = 10 # for cfd comp
+stop_time = 4 # for cfd comp
 timestepper = 'RK3' # supposedly the more stable one
 
 # Plotting parameters
@@ -31,17 +30,14 @@ plotting = None # defined below
 # General MFS parameters
 wind_only = False
 
-# # grid setup
+## grid setup
 dx = .5
-# Lx = 54 # for cfd comp
-# Ly = 16
-# Lz = 20
 Lx = 16 # for leakage tests
-Ly = 20
+Ly = 8
 Lz = 16
 stop_time = stop_time
 nsteps_per_second = 25
-D = 2/8
+D = .25
 gamma = 1
 c = 0
 
@@ -53,32 +49,33 @@ n_copies = 10
 
 # obstacle parameters
 obstacle = True
-shape_params = np.array([12,Ly/2,4,2,1])
+shape_params = np.array([10,Ly/2,4,2,1])
+# mfs_points_params = np.array([.5,3,.6])
+mfs_points_params = np.array([1,4,0]) # should do nothing
 
 # wind MFS parameters
 uinf = uinf # wind in x,y,z direction. Wind in z must be 0.
-rs_wind = shape_params[3]-1.2 # only gonna work if r > 1.0
+rs_wind = shape_params[3]-1.2
 rs_wind_int = shape_params[3]+.2
 Nb_wind = 328
 Ns_wind_ratio = 3/6
 Ns_wind_int_ratio = 3/6
-z0 = 0.00
+z0 = 0
 z_msr = 2.4
 
 # parameters that control getting the CFD windfield data
-## currently doesn't work if obstacle = False
-interpolate_wind_from_data = 2 # if this is 0, use potential flow
+## currently doesn't work if obstacle = false
+interpolate_wind_from_data = 0 # if this is 0, use potential flow
 wind_data_points_pathstr = 'C:/Users/sedox/OneDrive/Documents/silo_condensed/system/CellCenters1.csv'
 wind_data_values_pathstr = f'C:/Users/sedox/OneDrive/Documents/silo_condensed/{uinf[0]}/U'
 wind_data_points = pd.read_csv(wind_data_points_pathstr)
 wind_data_points = wind_data_points[['Result_0', 'Result_1', 'Result_2']].to_numpy()
-print(f'wind data (xmin, xmax, ymin, ymax, zmin, zmax): ({np.min(wind_data_points[:,0])}, {np.max(wind_data_points[:,0])}, {np.min(wind_data_points[:,1])}, {np.max(wind_data_points[:,1])}, {np.min(wind_data_points[:,2])}, {np.max(wind_data_points[:,2])})')
 wind_data_points = np.array(wind_data_points) + np.array([shape_params[0], shape_params[1], shape_params[0]*0])
-print(f'wind data (xmin, xmax, ymin, ymax, zmin, zmax): ({np.min(wind_data_points[:,0])}, {np.max(wind_data_points[:,0])}, {np.min(wind_data_points[:,1])}, {np.max(wind_data_points[:,1])}, {np.min(wind_data_points[:,2])}, {np.max(wind_data_points[:,2])})')
 wind_data_values = Ofpp.parse_internal_field(wind_data_values_pathstr)
 wind_data_values = np.array(wind_data_values)
 
 # concentration MFS parameters
+boundary_type = 'Neumann' # 'Neumann' or 'Robin'
 rs_conc = shape_params[3]-0.8
 Nb_conc = 564
 Ns_conc_ratio = 3/6
@@ -86,20 +83,20 @@ Ns_conc_int_ratio = 0 # should do nothing, if using axisymmetric.
 surface_interp_type = 2 # 1 = linear, 2 = quadratic, ...
 solve_method = 'lsqr' # i don't remember what this was supposed to do
 svd_thresh = 1e-08
-max_dist_thresh = 10*dx
+max_dist_thresh = 4*dx
 
 # interior extension for homogeneous concentration solution
-sigma = 1. # this is for interior solution, not source spread
+sigma = None # this is for interior solution, not source spread
 Nb_conc_int = 12
 threshold = 1e-16
 use_deriv_for_int = False
 interior_extension_function = np.array([1,.15,.1]) # interior_extension_function[0] = 0 for biharmonic, 1 for gaussian.
-rs_conc_int = shape_params[3] # remember to change this based on interior function.
+rs_conc_int = 1 # should do nothing, if using axisymmetric?
 rs_ratio = 0.9 # used for calculating axisymmetric MFS points
 use_int = 'axisymmetric'
 
 # boundary parameters
-boundary_threshold = 1.
+boundary_threshold = 1
 
 # diagnostic parameters
 Nb_conc_eval = 1038
@@ -125,6 +122,7 @@ h = simulate(
     # obstacle parameters
     obstacle,
     shape_params,
+    mfs_points_params,
 
     # wind MFS parameters
     uinf,
@@ -140,6 +138,7 @@ h = simulate(
     wind_data_values,
 
     # concentration MFS parameters
+    boundary_type,
     rs_conc,
     rs_conc_int,
     rs_ratio,

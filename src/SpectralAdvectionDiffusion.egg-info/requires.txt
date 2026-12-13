@@ -1,0 +1,4 @@
+finufft
+
+[:sys_platform != "darwin"]
+cufinufft

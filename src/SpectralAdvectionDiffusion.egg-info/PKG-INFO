@@ -6,6 +6,8 @@ Author-email: Andres Pruet <andres_pruet@mines.edu>
 Project-URL: Homepage, https://github.com/andres-pruet/spectral-advection-diffusion
 Requires-Python: >=3.9
 Description-Content-Type: text/markdown
+Requires-Dist: finufft
+Requires-Dist: cufinufft; sys_platform != "darwin"
 
 # Installation instructions
 

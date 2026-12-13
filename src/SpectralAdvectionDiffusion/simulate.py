@@ -42,6 +42,7 @@ class simulate:
     # obstacle parameters
     obstacle,
     shape_params,
+    mfs_points_params,
 
     # wind parameters
     uinf,
@@ -57,6 +58,7 @@ class simulate:
     wind_data_values,
 
     # concentration MFS parameters
+    boundary_type,
     rs_conc,
     rs_conc_int,
     rs_ratio,
@@ -229,8 +231,8 @@ class simulate:
             print(f'time to factor boundary condition matrices: {time.time() - start}')
 
         start = time.time()
-        self.get_mfs_pts(shape_params, Nb_conc, Ns_conc_ratio, Ns_wind_int_ratio, Ns_conc_int_ratio, rs_conc, rs_conc_int, Nb_wind, Ns_wind_ratio, rs_wind, rs_wind_int, obstacle) # just sets the arrays as instance variables
-        self.get_eval_pts(shape_params, Nb_conc_eval, obstacle)
+        self.get_mfs_pts(shape_params, Nb_conc, Ns_conc_ratio, Ns_wind_int_ratio, Ns_conc_int_ratio, rs_conc, rs_conc_int, Nb_wind, Ns_wind_ratio, rs_wind, rs_wind_int, obstacle, mfs_points_params) # just sets the arrays as instance variables
+        self.get_eval_pts(shape_params, Nb_conc_eval, obstacle, mfs_points_params)
         self.get_Ch_masks(obstacle)
         print(f'time to get mfs points/eval points/ Ch masks: {time.time() - start}')
 
@@ -251,11 +253,13 @@ class simulate:
         self.Ux,self.Uy,self.Uz,self.alpha_wind = get_wind_field(self.xx,self.yy,self.zz,self.grid_pts,self.interior_mask,uinf,shape_params,
                                                     self.surface_points_wind, self.source_points_wind, self.source_points_int_wind, z0, z_msr, obstacle,
                                                     interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh)
+        self.wind_surface_values = get_wind_values(self.surface_points, self.source_points_wind, self.alpha_wind, z0, z_msr, uinf, interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh)
+        self.wind_eval_values = get_wind_values(self.eval_pts, self.source_points_wind, self.alpha_wind, z0, z_msr, uinf, interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh)
         self.Umax = np.max(norm(np.stack([self.Ux.ravel(),self.Uy.ravel(),self.Uz.ravel()],axis=1),axis=1))
         print(f'CFL condition (dt*umax/dx): {self.dt*self.Umax/dx}, Umax = {self.Umax}')
-        u_amax = np.argmax(norm(np.stack([self.Ux.ravel(),self.Uy.ravel(),self.Uz.ravel()],axis=1),axis=1))
-        u_pointmax = self.grid_pts[u_amax]
-        print(f'where Umax: x = {u_pointmax}, idx={u_amax}')
+        # u_amax = np.argmax(norm(np.stack([self.Ux.ravel(),self.Uy.ravel(),self.Uz.ravel()],axis=1),axis=1))
+        # u_pointmax = self.grid_pts[u_amax]
+        # print(f'where Umax: x = {u_pointmax}, idx={u_amax}')
 
         # # plot surface/source points in 3d
         # fig = plt.figure()
@@ -333,13 +337,13 @@ class simulate:
             self.G_mat = sparse.csr_matrix((G_mat_dense.ravel(), (R,C)), shape=(self.total_grid_pts, Ns)) #uncomment
             if not self.G_mat.sum():
                 print(f'WARNING: G_mat used for Ch is zero.')
-            self.M = precompute_mfs_matrices(self.source_points, self.surface_points, self.alphasq, shape_params)
+            self.M = precompute_mfs_matrices(self.source_points, self.surface_points, self.alphasq, shape_params, boundary_type, D, self.wind_surface_values)
             print(f'cond number of M: {np.linalg.cond(self.M)}')
-            self.M_eval = precompute_mfs_matrices(self.source_points, self.eval_pts, self.alphasq, shape_params)
+            self.M_eval = precompute_mfs_matrices(self.source_points, self.eval_pts, self.alphasq, shape_params, boundary_type, D, self.wind_eval_values)
             if np.sqrt(self.alphasq)*dx < 5.0:
                 print(f'WARNING: lambda*dx = {np.sqrt(self.alphasq)*dx} < 5.0, instability expected.')
             print(f'lambda: {np.sqrt(self.alphasq)} lambda*dx: {np.sqrt(self.alphasq)*dx}')
-            self.MtMinvMt = np.linalg.pinv(self.M.transpose() @ self.M) @ self.M.transpose()
+            self.MtMinvMt = col_scaled_pseudoinv(self.M)
             print(f'time to get Gmat and factor M: {time.time()-start}')
 
             start = time.time()
@@ -475,6 +479,7 @@ class simulate:
         self.sigma = sigma
         self.rs_conc = rs_conc
         self.shape_params = shape_params
+        self.mfs_points_params = mfs_points_params
         self.obstacle = obstacle
         self.gamma = gamma
         self.c = c
@@ -496,6 +501,9 @@ class simulate:
         self.use_deriv_for_int = use_deriv_for_int
         self.interpolate_wind_from_data = interpolate_wind_from_data
         self.solve_method = solve_method
+        self.boundary_type = boundary_type
+        self.z0 = z0
+        self.z_msr = z_msr
         
         # print(f'np.sqrt(alphasq): {np.sqrt(self.alphasq)}')
 
@@ -694,6 +702,7 @@ class simulate:
                 np.save(f'./data/plots/{self.sim_date}/yy',self.yy.get())
                 np.save(f'./data/plots/{self.sim_date}/zz',self.zz.get())
                 np.save(f'./data/plots/{self.sim_date}/shape_params',self.shape_params.get())
+                np.save(f'./data/plots/{self.sim_date}/mfs_points_params',self.mfs_points_params.get())
                 np.save(f'./data/plots/{self.sim_date}/obstacle',self.obstacle)
                 np.save(f'./data/plots/{self.sim_date}/wind_only',self.wind_only)
 
@@ -707,12 +716,17 @@ class simulate:
                 np.save(f'./data/plots/{self.sim_date}/source_location',self.source_location.get())
                 np.save(f'./data/plots/{self.sim_date}/leakages',leakages.get())
                 np.save(f'./data/plots/{self.sim_date}/leakages_times',leakages_times.get())
+                np.save(f'./data/plots/{self.sim_date}/uinf',self.uinf.get())
                 if self.obstacle and not self.interpolate_wind_from_data:
                     np.save(f'./data/plots/{self.sim_date}/alpha_wind',self.alpha_wind.get())
                 else:
                     np.save(f'./data/plots/{self.sim_date}/alpha_wind',self.alpha_wind)
                 np.save(f'./data/plots/{self.sim_date}/pts_per_area',self.pts_per_area)
                 np.save(f'./data/plots/{self.sim_date}/Umax',self.Umax)
+                np.save(f'./data/plots/{self.sim_date}/z0',self.z0)
+                np.save(f'./data/plots/{self.sim_date}/z_msr',self.z_msr)
+                np.save(f'./data/plots/{self.sim_date}/interpolate_wind_from_data',self.interpolate_wind_from_data)
+                np.save(f'./data/plots/{self.sim_date}/D',self.D)
             else:
                 os.mkdir(f'./data/plots/{self.sim_date}/')
                 np.save(f'./data/plots/{self.sim_date}/C_plots',C_plots)
@@ -724,6 +738,7 @@ class simulate:
                 np.save(f'./data/plots/{self.sim_date}/yy',self.yy)
                 np.save(f'./data/plots/{self.sim_date}/zz',self.zz)
                 np.save(f'./data/plots/{self.sim_date}/shape_params',self.shape_params)
+                np.save(f'./data/plots/{self.sim_date}/mfs_points_params',self.mfs_points_params)
                 np.save(f'./data/plots/{self.sim_date}/obstacle',self.obstacle)
                 np.save(f'./data/plots/{self.sim_date}/wind_only',self.wind_only)
 
@@ -737,9 +752,14 @@ class simulate:
                 np.save(f'./data/plots/{self.sim_date}/source_location',self.source_location)
                 np.save(f'./data/plots/{self.sim_date}/leakages',leakages)
                 np.save(f'./data/plots/{self.sim_date}/leakages_times',leakages_times)
+                np.save(f'./data/plots/{self.sim_date}/uinf',self.uinf)
                 np.save(f'./data/plots/{self.sim_date}/alpha_wind',self.alpha_wind)
                 np.save(f'./data/plots/{self.sim_date}/pts_per_area',self.pts_per_area)
                 np.save(f'./data/plots/{self.sim_date}/Umax',self.Umax)
+                np.save(f'./data/plots/{self.sim_date}/z0',self.z0)
+                np.save(f'./data/plots/{self.sim_date}/z_msr',self.z_msr)
+                np.save(f'./data/plots/{self.sim_date}/interpolate_wind_from_data',self.interpolate_wind_from_data)
+                np.save(f'./data/plots/{self.sim_date}/D',self.D)
 
     def get_first_step(self):
         if self.D>0:
@@ -886,7 +906,8 @@ class simulate:
         self.MtMinvMt,
         self.interior_mask,self.solve_method,
         self.G_mat,
-        self.evaluate, self.M, self.M_eval, self.eval_pts, self.nnv_eval, self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval,
+        self.boundary_type,self.D,self.wind_surface_values,
+        self.evaluate, self.M, self.M_eval, self.eval_pts, self.nnv_eval, self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval, self.wind_eval_values,
         )
     
     def get_C_int_method(self,C):
@@ -908,12 +929,15 @@ class simulate:
                             self.ABCDtrans_pinv, self.M_integer, self.N_integer, self.c_idxs, self.d_idxs,
                             self.k1mat, self.k2mat, self.interior_mask,
                             self.shape)
-    def get_mfs_pts(self, shape_params, Nb_conc, Ns_conc_ratio, Ns_wind_int_ratio, Ns_conc_int_ratio, rs_conc, rs_conc_int, Nb_wind, Ns_wind_ratio, rs_wind, rs_wind_int, obstacle):
+    def get_mfs_pts(self, shape_params, Nb_conc, Ns_conc_ratio, Ns_wind_int_ratio, Ns_conc_int_ratio, rs_conc, rs_conc_int, Nb_wind, Ns_wind_ratio, rs_wind, rs_wind_int, obstacle, mfs_points_params):
         # rs_conc = shape_params[3] - 13/np.sqrt(self.alphasq)
         print(f'rs_conc: {rs_conc}')
         if obstacle:
             print('getting surface/source pts...')
             shape = shape_params[-1]
+            dh_factor = mfs_points_params[0]
+            q = mfs_points_params[1]
+            c = mfs_points_params[2]
             sphere_number_list = np.load('./data/points/sphere_number_list.npy')
             # get concentration field points
             if shape==0:
@@ -950,9 +974,9 @@ class simulate:
                 Ns_cyl = int(np.round(h*Ns_dome/2/rs_conc))
                 Ns_dome_int = Ns_conc_int
                 Ns_cyl_int = int(np.round(h*Ns_dome_int/2/rs_conc_int))
-                self.surface_points = get_silo_pts(Nb_cyl,Nb_dome,h,r,x0)
-                self.source_points = get_silo_pts(Ns_cyl,Ns_dome,h,rs_conc,x0)
-                self.source_points_int = get_silo_pts(Ns_cyl_int,Ns_dome_int,h,rs_conc_int,x0)
+                self.surface_points = get_silo_pts(Nb_cyl,Nb_dome,h,r,x0,dh_factor,q,c)
+                self.source_points = get_silo_pts(Ns_cyl,Ns_dome,h,rs_conc,x0,dh_factor,q,c)
+                self.source_points_int = get_silo_pts(Ns_cyl_int,Ns_dome_int,h,rs_conc_int,x0,dh_factor,q,c)
 
                 # print(f'Nb_dome/2pir^2, Nb_cyl/2pirh: {Nb_dome/2/(2*pi*r**2),Nb_cyl/(2*pi*r*h)}')
                 # print(f'Ns_dome/2pir^2, Ns_cyl/2pirh: {Ns_dome/2/(2*pi*rs_conc**2),Ns_cyl/(2*pi*rs_conc*h)}')
@@ -992,9 +1016,9 @@ class simulate:
                 Ns_cyl = int(np.round(h*Ns_dome/2/rs_wind))
                 Ns_dome_int = Ns_wind_int
                 Ns_cyl_int = int(np.round(h*Ns_wind_int/2/rs_wind_int))
-                self.surface_points_wind = get_silo_pts(Nb_cyl,Nb_dome,h,r,x0)
-                self.source_points_wind = get_silo_pts(Ns_cyl,Ns_dome,h,rs_wind,x0)
-                self.source_points_int_wind = get_silo_pts(Ns_cyl_int,Ns_dome_int,h,rs_wind_int,x0)
+                self.surface_points_wind = get_silo_pts(Nb_cyl,Nb_dome,h,r,x0,dh_factor,q,c)
+                self.source_points_wind = get_silo_pts(Ns_cyl,Ns_dome,h,rs_wind,x0,dh_factor,q,c)
+                self.source_points_int_wind = get_silo_pts(Ns_cyl_int,Ns_dome_int,h,rs_wind_int,x0,dh_factor,q,c)
 
             if Ns_conc_int_ratio == 0:
                 self.source_points_int = np.array([])
@@ -1017,10 +1041,14 @@ class simulate:
             self.source_points_wind = np.array([])
             self.source_points_int_wind = np.array([])
 
-    def get_eval_pts(self, shape_params, Nb_conc_eval, obstacle):
+    def get_eval_pts(self, shape_params, Nb_conc_eval, obstacle, mfs_points_params):
         # these are just surface points
         shape = shape_params[-1]
+
         if obstacle:
+            dh_factor = mfs_points_params[0]
+            q = mfs_points_params[1]
+            c = mfs_points_params[2]
             if shape==0:
                 # sphere
                 x0 = np.array([shape_params[0],shape_params[1],shape_params[2]])
@@ -1034,7 +1062,7 @@ class simulate:
                 
                 Nb_dome = Nb_conc_eval
                 Nb_cyl = int(np.round(h*Nb_dome/2/r))
-                self.eval_pts = get_silo_pts(Nb_cyl,Nb_dome,h,r,x0)
+                self.eval_pts = get_silo_pts(Nb_cyl,Nb_dome,h,r,x0,dh_factor,q,c)
         else:
             self.eval_pts = np.array([])
 

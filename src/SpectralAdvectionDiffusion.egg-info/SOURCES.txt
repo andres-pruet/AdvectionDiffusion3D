@@ -7,4 +7,5 @@ src/SpectralAdvectionDiffusion/simulate.py
 src/SpectralAdvectionDiffusion.egg-info/PKG-INFO
 src/SpectralAdvectionDiffusion.egg-info/SOURCES.txt
 src/SpectralAdvectionDiffusion.egg-info/dependency_links.txt
+src/SpectralAdvectionDiffusion.egg-info/requires.txt
 src/SpectralAdvectionDiffusion.egg-info/top_level.txt

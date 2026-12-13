@@ -3,6 +3,7 @@ name: sad
 channels:
   - conda-forge
 dependencies:
+  - python>=3.9
   - numpy
   - numba
   - scipy
@@ -10,3 +11,7 @@ dependencies:
   - cupy
   - pyvista
   - imageio
+  - pip
+  - pip:
+      - finufft       # CPU NUFFT
+      - cufinufft     # GPU NUFFT (needs an NVIDIA GPU + CUDA driver)

@@ -11,7 +11,6 @@ from matplotlib import pyplot as plt
 import pandas as pd
 import Ofpp
 
-
 # for snakeviz:
     # run this only once:
     #   python -m cProfile -o output.prof script.py
@@ -22,8 +21,7 @@ import Ofpp
 
 ## parameters ##
 uinf = np.array([6,0,0])
-stop_time = 10 # for cfd comp
-# stop_time = 4 # for leakage comp
+stop_time = 4 # for cfd comp
 timestepper = 'RK3' # supposedly the more stable one
 
 # Plotting parameters
@@ -51,7 +49,9 @@ n_copies = 10
 
 # obstacle parameters
 obstacle = True
-shape_params = np.array([12,Ly/2,4,2,1])
+shape_params = np.array([10,Ly/2,4,2,1])
+# mfs_points_params = np.array([.5,3,.6])
+mfs_points_params = np.array([1,4,0]) # should do nothing
 
 # wind MFS parameters
 uinf = uinf # wind in x,y,z direction. Wind in z must be 0.
@@ -65,7 +65,7 @@ z_msr = 2.4
 
 # parameters that control getting the CFD windfield data
 ## currently doesn't work if obstacle = false
-interpolate_wind_from_data = 0 # if this is 0, use potential flow
+interpolate_wind_from_data = 1 # if this is 0, use potential flow
 wind_data_points_pathstr = 'C:/Users/sedox/OneDrive/Documents/silo_condensed/system/CellCenters1.csv'
 wind_data_values_pathstr = f'C:/Users/sedox/OneDrive/Documents/silo_condensed/{uinf[0]}/U'
 wind_data_points = pd.read_csv(wind_data_points_pathstr)
@@ -75,6 +75,7 @@ wind_data_values = Ofpp.parse_internal_field(wind_data_values_pathstr)
 wind_data_values = np.array(wind_data_values)
 
 # concentration MFS parameters
+boundary_type = 'Neumann' # 'Neumann' or 'Robin'
 rs_conc = shape_params[3]-0.8
 Nb_conc = 564
 Ns_conc_ratio = 3/6
@@ -89,7 +90,7 @@ sigma = None # this is for interior solution, not source spread
 Nb_conc_int = 12
 threshold = 1e-16
 use_deriv_for_int = False
-interior_extension_function = np.array([1,.3,.2]) # interior_extension_function[0] = 0 for biharmonic, 1 for gaussian.
+interior_extension_function = np.array([1,.15,.1]) # interior_extension_function[0] = 0 for biharmonic, 1 for gaussian.
 rs_conc_int = 1 # should do nothing, if using axisymmetric?
 rs_ratio = 0.9 # used for calculating axisymmetric MFS points
 use_int = 'axisymmetric'
@@ -121,6 +122,7 @@ h = simulate(
     # obstacle parameters
     obstacle,
     shape_params,
+    mfs_points_params,
 
     # wind MFS parameters
     uinf,
@@ -136,6 +138,7 @@ h = simulate(
     wind_data_values,
 
     # concentration MFS parameters
+    boundary_type,
     rs_conc,
     rs_conc_int,
     rs_ratio,

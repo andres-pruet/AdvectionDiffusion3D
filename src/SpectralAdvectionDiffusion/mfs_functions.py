@@ -60,34 +60,34 @@ def get_circle_pts(n,r,dth):
     pts = pts*r
     return pts
 
-## old helix formula
-# def get_cylinder_pts(n,h,r):
-#     # a hollow cylinder, might not be stable at the caps
-#     # helix method
-#     nrev = np.sqrt(h*n/(2*pi))
-#     theta = np.linspace(0,2*pi*nrev,n)
-#     dh_vec = np.linspace(0,h,n)
-#     pts = np.stack([
-#         r*np.cos(theta),
-#         r*np.sin(theta),
-#         dh_vec
-#     ], axis=1)
-#     return pts
-
-def get_cylinder_pts(n,h,r):
+def get_cylinder_pts(n,h,r,dh_factor,q,c):
     # a hollow cylinder, might not be stable at the caps
     # adds dh/2 to the height of each ring
-    dh = (2*pi*h/n)**(1/2)
-    nr = int(np.round(h/dh))
-    nc = int(np.round(n/nr))
+    
+    dh1 = (2*pi*h/n)**(1/2)
+    dh = dh_factor*(2*pi*h/n)**(1/2)
+    nr1 = h/dh1
+    nc = int(np.round(n/nr1)) # number of points per circle
+
+    k1 = int((q-dh/2)/dh) # q is thresh for when the distance between circles starts to increase.
+    cheights = np.arange(k1+1)*dh+dh/2
+    i = 1
+    while cheights[-1]<h:
+        newdh = dh/(i)**c # c controls how fast dh shrinks.
+        cheights = np.append(cheights, cheights[-1]+newdh)
+        i = i+1
+    cheights = cheights[:-1]
+    nr = len(cheights)
+    # print(f'nr: {nr}, nc: {nc}')
+    
     n = nr*nc
     pts = np.zeros((n,3))
     for i in np.arange(nr):
-        pts[(i*nc):((i+1)*nc)] = get_circle_pts(nc,r,(i%2)*pi/nc) + np.array([0*dh,0*dh,i*dh])
+        pts[(i*nc):((i+1)*nc)] = get_circle_pts(nc,r,(i%2)*pi/nc) + np.array([0*dh,0*dh,cheights[i]])
     pts = pts + np.array([0*dh,0*dh,dh/2])
     return pts
 
-def get_silo_pts(n1,n2,h,r,x0,dth = 0):
+def get_silo_pts(n1,n2,h,r,x0,dh_factor,q,c,dth = 0):
     '''
     n1: num of pts in cylinder part
     n2: num of pts in hemisphere part
@@ -95,7 +95,7 @@ def get_silo_pts(n1,n2,h,r,x0,dth = 0):
     r: radius
     x0: location (x,y,z) of center of bottom of silo
     '''
-    pts1 = get_cylinder_pts(n1,h,r)
+    pts1 = get_cylinder_pts(n1,h,r,dh_factor,q,c)
     sph_pts = get_tdesign_points(n2)
     idxs = np.where(sph_pts[:,2]>0)
     pts2 = sph_pts[idxs]
@@ -256,7 +256,7 @@ def get_dGdn_conc_mat(x,xj,ksq,normals):
     nx = dGdx * normals[:,0][:,np.newaxis]
     ny = dGdy * normals[:,1][:,np.newaxis]
     nz = dGdz * normals[:,2][:,np.newaxis]
-    return dGdx*nx + dGdy*ny + dGdz*nz
+    return nx + ny + nz
 
 def get_G_int_mat(x, xj, sigma, interior_extension_function, use_deriv_for_int):
     if interior_extension_function[0]=='gaussian':
@@ -450,6 +450,41 @@ def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_poi
             alpha = 0
     return Ux, Uy, Uz, alpha
 
+def get_wind_values(x, xj, alpha, z0, z_msr, uinf, interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh):
+    if interpolate_wind_from_data:
+        exps = get_interp_exponents(interpolate_wind_from_data)
+        max_neighbors_wind = 12*len(exps) # this maximum is HARDCODED or now, due to space issues.
+
+        # collect points in space: interpolate from wind_data_points, onto grid_pts_exterior.
+        tr = KDTree(wind_data_points)
+        dists, npi_full = tr.query(x,k=max_neighbors_wind) # npi[i,j] = grid_pts[i] neighbor[j]'s index
+        nnv_coord_full = np.zeros((len(x), max_neighbors_wind, 3))
+        nnv_coord_full[:,:,0] = wind_data_points[npi_full,0]
+        nnv_coord_full[:,:,1] = wind_data_points[npi_full,1]
+        nnv_coord_full[:,:,2] = wind_data_points[npi_full,2]
+        # interp windfield to grid points (exterior)
+        print(f'getting interp matrices for concentration surface points windfield...')
+        Vinv, Gx, Gy, Gz, interp_nn = get_interp_matrices(x, nnv_coord_full, 0, exps, svd_thresh, max_dist_thresh)
+
+        npi = npi_full[:,:interp_nn]
+        Ux = triquad_interp_values(wind_data_values[:,0],npi,Vinv)
+        Uy = triquad_interp_values(wind_data_values[:,1],npi,Vinv)
+        Uz = triquad_interp_values(wind_data_values[:,2],npi,Vinv)
+        return np.stack([Ux,Uy,Uz],axis=1)
+        
+    else:
+        if z0==0:
+            uinf_grid_x = np.zeros(len(x))+uinf[0]
+            uinf_grid_y = np.zeros(len(x))+uinf[1]
+        else:
+            uinf_grid_x, uinf_grid_y = get_ABL_wind(x, z0, z_msr, uinf)
+        uinf_grid_z = np.zeros(len(x))
+        dGdx_mat,dGdy_mat,dGdz_mat = gradG_wind(x, xj) # later we should change this to outside the function, if this func is called multiple times.
+        Ux = (dGdx_mat @ alpha + uinf_grid_x)
+        Uy = (dGdy_mat @ alpha + uinf_grid_y)
+        Uz = (dGdz_mat @ alpha + uinf_grid_z)
+        return np.stack([Ux,Uy,Uz],axis=1)
+
 def get_potential_flow_sphere(pts, shape_params, uinf, interior_mask):
     # potential flow around a sphere.
     if shape_params[-1] != 0 or shape_params[2] !=0 or norm(uinf) != uinf[0]:
@@ -478,18 +513,19 @@ def get_potential_flow_sphere(pts, shape_params, uinf, interior_mask):
     Uz = Uz*(~interior_mask)
     return Ux, Uy, Uz
 
-def precompute_mfs_matrices(source_points, surface_points, alphasq, shape_params):
+def precompute_mfs_matrices(source_points, surface_points, alphasq, shape_params, boundary_type, D, wind_surface_values):
     Ns_conc = len(source_points)
 
-    dGdx_mat_surface, dGdy_mat_surface, dGdz_mat_surface = gradG_conc(surface_points, source_points, np.sqrt(alphasq))
     normal_arr = get_normal_arr(surface_points, shape_params)
-    normal_arr_x = normal_arr[:,0]
-    normal_arr_y = normal_arr[:,1]
-    normal_arr_z = normal_arr[:,2]
-    normal_mat_x = np.repeat(normal_arr_x,Ns_conc).reshape(np.shape(dGdx_mat_surface))
-    normal_mat_y = np.repeat(normal_arr_y,Ns_conc).reshape(np.shape(dGdx_mat_surface))
-    normal_mat_z = np.repeat(normal_arr_z,Ns_conc).reshape(np.shape(dGdx_mat_surface))
-    M = dGdx_mat_surface * normal_mat_x + dGdy_mat_surface * normal_mat_y + dGdz_mat_surface * normal_mat_z
+    M_diffuse = get_dGdn_conc_mat(surface_points, source_points, alphasq, normal_arr)
+
+    if boundary_type=='Neumann':
+        M = M_diffuse
+    elif boundary_type=='Robin':
+        G_mat_surface = get_G_conc_mat(surface_points, source_points, alphasq)
+        udotn_mat = np.repeat((wind_surface_values*normal_arr).sum(axis=1),Ns_conc).reshape(np.shape(G_mat_surface))
+        M_adv = G_mat_surface * udotn_mat
+        M = -D*M_diffuse + M_adv
 
     return(M)
 
@@ -680,6 +716,21 @@ def get_interp_matrices(surface_points, nnv_coord_full, interp_nn_initial, exps,
 
     return Vinv, Gx, Gy, Gz, interp_nn
 
+def col_scaled_pseudoinv(M):
+    D = norm(M, axis=0)
+    D[D == 0] = 1
+    A = M / D[None,:]
+    U, S, Vh = np.linalg.svd(A, full_matrices=False)
+    if any(S==0):
+        print(f'Error: matrix M is rank-deficient')
+    else:
+        Sinv = 1/S
+    V = np.transpose(Vh)
+    Uh = np.transpose(U)
+    Minv_scaled = V@np.diag(Sinv)@Uh
+    Minv = Minv_scaled / D[:,None]
+    return Minv
+
 def triquad_interp_old(C,nnv,AtA_invAt,solve_method):
     # nnv should be Ns-by-27-by-3.
     # it has [y-coord,z-coord,x-coord]
@@ -789,7 +840,8 @@ def get_Ch(
         MtMinvMt,
         interior_mask,solve_method,
         G_mat,
-        evaluate, M, M_eval, eval_pts, nnv_eval, Vinv_eval,Gx_eval,Gy_eval,Gz_eval,
+        boundary_type,D,wind_surface_values,
+        evaluate, M, M_eval, eval_pts, nnv_eval, Vinv_eval,Gx_eval,Gy_eval,Gz_eval,wind_eval_values,
            ):
     # here, only calculate Ch on the exterior. Add Ch_int later.
     
@@ -803,7 +855,12 @@ def get_Ch(
     if evaluate and (len(surface_points) != len(np.unique(dCdx_interpolated))):
         print(f'Warning: interpolated surface values are not unique: {len(surface_points)} vs {len(np.unique(dCdx_interpolated))}')
 
-    y = -dCdx_interpolated*normals[:,0] - dCdy_interpolated*normals[:,1] - dCdz_interpolated*normals[:,2] # this is flux against the surface of the obstacle, assuming u dot n = 0
+    y_diff = -dCdx_interpolated*normals[:,0] - dCdy_interpolated*normals[:,1] - dCdz_interpolated*normals[:,2]
+    if boundary_type=='Neumann':
+        y = y_diff # this is flux against the surface of the obstacle, assuming u dot n = 0
+    elif boundary_type=='Robin':
+        y_adv = interp_surface_values * (wind_surface_values * normals).sum(axis=1)
+        y = -D*y_diff - y_adv
 
     alpha = MtMinvMt @ y # to make gradG dot n = 0
     Ch = (G_mat @ alpha)*(~interior_mask)
@@ -821,7 +878,15 @@ def get_Ch(
         dCdx_interpolated_eval = interp_eval_grad[:,0]
         dCdy_interpolated_eval = interp_eval_grad[:,1]
         dCdz_interpolated_eval = interp_eval_grad[:,2]
-        leakages_Cp = dCdx_interpolated_eval*eval_normals[:,0] + dCdy_interpolated_eval*eval_normals[:,1] + dCdz_interpolated_eval*eval_normals[:,2] # note that this leakage doesn't account for wind
+
+        y_diff = -dCdx_interpolated_eval*eval_normals[:,0] - dCdy_interpolated_eval*eval_normals[:,1] - dCdz_interpolated_eval*eval_normals[:,2]
+        if boundary_type=='Neumann':
+            y = y_diff # this is flux against the surface of the obstacle, assuming u dot n = 0
+        elif boundary_type=='Robin':
+            y_adv = interp_eval_values * (wind_eval_values * eval_normals).sum(axis=1)
+            y = -D*y_diff - y_adv
+
+        leakages_Cp = -y # if using neumann boundary conditions, doesn't account for wind.
 
         leakages_Ch = M_eval @ alpha
         leakages_new = leakages_Ch + leakages_Cp
@@ -989,3 +1054,4 @@ def get_interp_matrix(surface_points, nnv_coord, interp_type, solve_method):
             return AtA_invAt
         elif solve_method == 'lsqr':
             return sparse.csc_matrix(big_A)
+

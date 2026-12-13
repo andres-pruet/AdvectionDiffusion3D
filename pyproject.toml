@@ -7,6 +7,10 @@ authors = [
 description = "2D advection-diffusion simulation"
 readme = "readme.md"
 requires-python = ">=3.9"
+dependencies = [
+  "finufft",                                    # CPU NUFFT
+  "cufinufft; sys_platform != 'darwin'",        # GPU NUFFT (no macOS build)
+]
 
 [build-system]
 requires = ["setuptools >= 77.0.3"]
@@ -19,4 +23,4 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [project.urls]
-Homepage = "https://github.com/andres-pruet/spectral-advection-diffusion"
+Homepage = "https://github.com/andres-pruet/AdvectionDiffusion3D"
