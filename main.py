@@ -44,7 +44,7 @@ c = 0
 # initial conditions for C
 source_location = np.array([4,Ly/2,2])
 source_spread = .5 # seems like stability also depends on source spread.
-source_type = 'puff'
+source_type = 'plume'
 n_copies = 10
 
 # obstacle parameters
@@ -96,7 +96,7 @@ rs_ratio = 0.9 # used for calculating axisymmetric MFS points
 use_int = 'axisymmetric'
 
 # boundary parameters
-boundary_threshold = 1
+boundary_threshold = .1
 
 # diagnostic parameters
 Nb_conc_eval = 1038

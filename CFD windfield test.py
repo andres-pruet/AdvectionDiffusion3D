@@ -21,7 +21,7 @@ import Ofpp
 
 ## parameters ##
 uinf = np.array([6,0,0])
-stop_time = 4 # for cfd comp
+stop_time = 8 # for cfd comp
 timestepper = 'RK3' # supposedly the more stable one
 
 # Plotting parameters
@@ -32,25 +32,25 @@ wind_only = False
 
 ## grid setup
 dx = .5
-Lx = 16 # for leakage tests
-Ly = 8
+Lx = 40 # for leakage tests
+Ly = 10
 Lz = 16
 stop_time = stop_time
-nsteps_per_second = 25
-D = .25
+nsteps_per_second = 200
+D = 2
 gamma = 1
 c = 0
 
 # initial conditions for C
-source_location = np.array([4,Ly/2,2])
+source_location = np.array([4,Ly/2+2,6]) # for probe 17 (far away)
+# source_location = np.array([16,Ly/2,2]) # for probe 30 (close)
 source_spread = .5 # seems like stability also depends on source spread.
-source_type = 'puff'
+source_type = 'plume'
 n_copies = 10
 
 # obstacle parameters
 obstacle = True
-shape_params = np.array([10,Ly/2,4,2,1])
-# mfs_points_params = np.array([.5,3,.6])
+shape_params = np.array([20,Ly/2,4,2,1])
 mfs_points_params = np.array([1,4,0]) # should do nothing
 
 # wind MFS parameters
@@ -65,7 +65,7 @@ z_msr = 2.4
 
 # parameters that control getting the CFD windfield data
 ## currently doesn't work if obstacle = false
-interpolate_wind_from_data = 0 # if this is 0, use potential flow
+interpolate_wind_from_data = 1 # if this is 0, use potential flow
 wind_data_points_pathstr = 'C:/Users/sedox/OneDrive/Documents/silo_condensed/system/CellCenters1.csv'
 wind_data_values_pathstr = f'C:/Users/sedox/OneDrive/Documents/silo_condensed/{uinf[0]}/U'
 wind_data_points = pd.read_csv(wind_data_points_pathstr)
@@ -96,7 +96,7 @@ rs_ratio = 0.9 # used for calculating axisymmetric MFS points
 use_int = 'axisymmetric'
 
 # boundary parameters
-boundary_threshold = 1
+boundary_threshold = .2
 
 # diagnostic parameters
 Nb_conc_eval = 1038

@@ -253,13 +253,15 @@ class simulate:
         self.Ux,self.Uy,self.Uz,self.alpha_wind = get_wind_field(self.xx,self.yy,self.zz,self.grid_pts,self.interior_mask,uinf,shape_params,
                                                     self.surface_points_wind, self.source_points_wind, self.source_points_int_wind, z0, z_msr, obstacle,
                                                     interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh)
-        self.wind_surface_values = get_wind_values(self.surface_points, self.source_points_wind, self.alpha_wind, z0, z_msr, uinf, interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh)
-        self.wind_eval_values = get_wind_values(self.eval_pts, self.source_points_wind, self.alpha_wind, z0, z_msr, uinf, interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh)
+        if obstacle:
+            self.wind_surface_values = get_wind_values(self.surface_points, self.source_points_wind, self.alpha_wind, z0, z_msr, uinf, interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh)
+            self.wind_eval_values = get_wind_values(self.eval_pts, self.source_points_wind, self.alpha_wind, z0, z_msr, uinf, interpolate_wind_from_data, wind_data_points, wind_data_values, svd_thresh, max_dist_thresh)
         self.Umax = np.max(norm(np.stack([self.Ux.ravel(),self.Uy.ravel(),self.Uz.ravel()],axis=1),axis=1))
         print(f'CFL condition (dt*umax/dx): {self.dt*self.Umax/dx}, Umax = {self.Umax}')
-        # u_amax = np.argmax(norm(np.stack([self.Ux.ravel(),self.Uy.ravel(),self.Uz.ravel()],axis=1),axis=1))
-        # u_pointmax = self.grid_pts[u_amax]
-        # print(f'where Umax: x = {u_pointmax}, idx={u_amax}')
+        u_amax = np.argmax(norm(np.stack([self.Ux.ravel(),self.Uy.ravel(),self.Uz.ravel()],axis=1),axis=1))
+        u_pointmax = self.grid_pts[u_amax]
+        print(f'where Umax: x = {u_pointmax}, idx={u_amax}')
+        print(f'at Umax, Ux,Uy,Uz: {self.Ux.ravel()[u_amax]},{self.Uy.ravel()[u_amax]},{self.Uz.ravel()[u_amax]},')
 
         # # plot surface/source points in 3d
         # fig = plt.figure()
@@ -468,6 +470,7 @@ class simulate:
             nterms = len(exps)
             interp_nn_initial = 0
             self.Vinv, self.Gx, self.Gy, self.Gz, self.interp_nn = get_interp_matrices(self.surface_points, self.nnv_coord_full, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
+            print(f'getting eval interp...')
             self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval, self.interp_nn_eval = get_interp_matrices(self.eval_pts, self.nnv_coord_full_eval, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
             self.nnv = self.nnv_full[:,:self.interp_nn,:]
             self.nnv_eval = self.nnv_full_eval[:,:self.interp_nn_eval,:]

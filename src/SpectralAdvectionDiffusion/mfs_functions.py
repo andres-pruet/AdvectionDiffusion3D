@@ -761,6 +761,12 @@ def triquad_interp_values(C,npi,Vinv):
     val = Vinv @ big_y
     return val
 
+def triquad_interp_values_and_grad(C,npi,Vinv,Gx,Gy,Gz):
+    big_y = C[npi.ravel()]
+    val = Vinv @ big_y
+    grad = np.stack([Gx @ big_y, Gy @ big_y, Gz @ big_y], axis=1)
+    return val, grad
+
 def get_Ch_old(
         Cp,
         surface_points,
