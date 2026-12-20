@@ -302,7 +302,7 @@ def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_poi
     Nz = len(zz)
     dim = (Ny,Nz,Nx)
 
-    if interpolate_wind_from_data: # linear interpolation (with weighted means)
+    if interpolate_wind_from_data: # polynomial interpolation
         # set up interp parameters
         total_grid_pts = len(grid_pts)
         exps = get_interp_exponents(interpolate_wind_from_data)
@@ -854,7 +854,10 @@ def get_Ch(
     dim = (len(Cp),len(Cp[0]),len(Cp[0,0]))
     Ny,Nz,Nx = dim
 
-    interp_surface_values, interp_surface_grad = triquad_interp(Cp,nnv,Vinv,Gx,Gy,Gz)
+    if interp_type == 'polynomial':
+        interp_surface_values, interp_surface_grad = triquad_interp(Cp,nnv,Vinv,Gx,Gy,Gz)
+    elif interp_type == 'nufft':
+        interp_surface_values, interp_surface_grad = execute_nufft_plan(plan,Cp,ik,il,Dcheb)
     dCdx_interpolated = interp_surface_grad[:,0]
     dCdy_interpolated = interp_surface_grad[:,1]
     dCdz_interpolated = interp_surface_grad[:,2]

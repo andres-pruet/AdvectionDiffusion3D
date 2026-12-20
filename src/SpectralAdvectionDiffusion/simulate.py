@@ -87,37 +87,17 @@ class simulate:
         pi = np.pi
         norm = np.linalg.norm
         
-        self.Nx = int(np.round(Lx / dx))
-        if self.Nx%2:
-            self.Nx = self.Nx+1
-        self.Ny = int(np.round(Ly / dx))
-        if self.Ny%2:
-            self.Ny = self.Ny+1
-        Lx = dx*self.Nx
-        Ly = dx*self.Ny
-        self.Nz = int(np.round(pi/(np.arcsin(2*dx/Lz))+1)) # this should make the ratio dx/dz close to 1 at the center.
-        self.xx = dx*np.arange(1,self.Nx+1)
-        self.yy = dx*np.arange(1,self.Ny+1)
-        Dcheb0,zz0 = cheb(self.Nz-1)
-        self.zz = Lz*0.5*(zz0+1)
-        self.Dcheb = Dcheb0 / (Lz*0.5)
-        self.Y,self.Z,self.X = np.meshgrid(self.yy,self.zz,self.xx, indexing='ij')
-        dim = np.shape(self.Y)
-        self.shape = dim
-        self.grid_pts = np.stack([self.X.ravel(), self.Y.ravel(), self.Z.ravel()], axis=1)
-        self.total_grid_pts = len(self.grid_pts)
-        self.Lx = Lx
-        self.Ly = Ly
-        self.Lz = Lz
-        print(f'number of cell centers: {len(wind_data_points)}')
+        self.get_grid_points(Lx,Ly,Lz,dx)
+        
         if interpolate_wind_from_data:
+            print(f'number of cell centers: {len(wind_data_points)}')
             # truncate cell centers to save data
             idxs = np.where(
                 (wind_data_points[:,0] > 0 - dx) & (wind_data_points[:,0] < Lx + dx) & (wind_data_points[:,1] > 0 - dx) & (wind_data_points[:,1] < Ly + dx) & (wind_data_points[:,2] > 0 - dx) & (wind_data_points[:,2] < Lz + dx)
             )[0]
             wind_data_points = wind_data_points[idxs]
             wind_data_values = wind_data_values[idxs]
-        print(f'number of cell centers: {len(wind_data_points)}')
+            print(f'number of cell centers: {len(wind_data_points)}')
         print(f'grid shape: {np.shape(self.X)}, total grid points: {self.total_grid_pts}')
         if self.total_grid_pts > 500000:
             print(f'WARNING: TOTAL GRID POINTS EXCEEDS 500,000. MALOC ERROR EXPECTED.')
@@ -1115,4 +1095,31 @@ class simulate:
             self.Ch_value_support_idxs = np.where(dists_grid<r2_value)[0]
             self.Ch_deriv_support_idxs = np.where(dists_grid<r2_deriv)[0]
 
-
+    def get_grid_points(self,Lx,Ly,Lz,dx):
+        Nx = int(np.round(Lx / dx))
+        if Nx%2:
+            Nx = Nx+1
+        Ny = int(np.round(Ly / dx))
+        if Ny%2:
+            Ny = Ny+1
+        Lx = dx*Nx
+        Ly = dx*Ny
+        Nz = int(np.round(pi/(np.arcsin(2*dx/Lz))+1)) # this should make the ratio dx/dz close to 1 at the center.
+        xx = dx*np.arange(1,Nx+1)
+        yy = dx*np.arange(1,Ny+1)
+        Dcheb0,zz0 = cheb(Nz-1)
+        zz = Lz*0.5*(zz0+1)
+        Dcheb = Dcheb0 / (Lz*0.5)
+        Y,Z,X = np.meshgrid(yy,zz,xx, indexing='ij')
+        grid_pts = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=1)
+        self.grid_pts = grid_pts
+        self.xx = xx
+        self.yy = yy
+        self.zz = zz
+        self.X = X
+        self.Y = Y
+        self.Z = Z
+        self.Dcheb = Dcheb
+        self.Lx = Lx
+        self.Ly = Ly
+        self.Lz = Lz
