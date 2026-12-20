@@ -109,15 +109,16 @@ class simulate:
         self.Lx = Lx
         self.Ly = Ly
         self.Lz = Lz
-        print(f'number of cell centers: {len(wind_data_points)}')
+        
         if interpolate_wind_from_data:
             # truncate cell centers to save data
+            print(f'number of cell centers: {len(wind_data_points)}')
             idxs = np.where(
                 (wind_data_points[:,0] > 0 - dx) & (wind_data_points[:,0] < Lx + dx) & (wind_data_points[:,1] > 0 - dx) & (wind_data_points[:,1] < Ly + dx) & (wind_data_points[:,2] > 0 - dx) & (wind_data_points[:,2] < Lz + dx)
             )[0]
             wind_data_points = wind_data_points[idxs]
             wind_data_values = wind_data_values[idxs]
-        print(f'number of cell centers: {len(wind_data_points)}')
+            print(f'number of cell centers: {len(wind_data_points)}')
         print(f'grid shape: {np.shape(self.X)}, total grid points: {self.total_grid_pts}')
         if self.total_grid_pts > 500000:
             print(f'WARNING: TOTAL GRID POINTS EXCEEDS 500,000. MALOC ERROR EXPECTED.')

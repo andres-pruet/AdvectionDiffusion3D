@@ -11,6 +11,8 @@ dependencies:
   - cupy
   - pyvista
   - imageio
+  - pandas
+  - Ofpp
   - pip
   - pip:
       - finufft       # CPU NUFFT
