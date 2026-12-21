@@ -16,6 +16,7 @@ if gpu:
                 return func(*args, **kwargs)
             return wrapper
         return decorator
+    tohost = np.asnumpy
 else:
     print('not using gpu')
     import numpy as np
@@ -27,7 +28,10 @@ else:
     from scipy.sparse.linalg import lsqr
     from scipy.spatial import KDTree
     from numba import njit
+    tohost = lambda x: x
 import sys
+from scipy.fft import dct
+import finufft as fi
 
 pi = np.pi
 norm = np.linalg.norm
@@ -302,7 +306,7 @@ def get_wind_field(xx,yy,zz,grid_pts,interior_mask,uinf,shape_params,surface_poi
     Nz = len(zz)
     dim = (Ny,Nz,Nx)
 
-    if interpolate_wind_from_data: # linear interpolation (with weighted means)
+    if interpolate_wind_from_data: # polynomial interpolation
         # set up interp parameters
         total_grid_pts = len(grid_pts)
         exps = get_interp_exponents(interpolate_wind_from_data)
@@ -837,24 +841,85 @@ def get_Ch_old(
     else: 
         return alpha, Ch, 0, 0
 
+def get_plan(Nx,Ny,Nz,Lx,Ly,Lz,dx,dy,targs,eps=1e-08):
+    mx = Nx
+    my = Ny
+    mz = 2*Nz-1
+    plan = fi.Plan(2, (mx, my, mz), eps=eps, isign=1, dtype=complex, n_trans=4)
+    # tx = targs[:,0]*2*pi/Lx
+    # ty = targs[:,1]*2*pi/Ly
+    tx = (targs[:,0]-dx)*2*pi/Lx # gotta subtract dx because our actual input points are shifted fwd by dx
+    ty = (targs[:,1]-dy)*2*pi/Ly # gotta subtract dy because our actual input points are shifted fwd by dy
+    tz = np.arccos(2*(targs[:,2]/Lz)-1)
+
+    # write to CPU:
+    tx = tohost(tx)
+    ty = tohost(ty)
+    tz = tohost(tz)
+    plan.setpts(tx,ty,tz)
+    return plan
+
+def get_f_coefs(C):
+    C = np.array(C,dtype=complex)
+    C_trans1 = np.fft.fft2(C,axes=(0,2))
+    # reorder the frequencies to agree with finufft
+    C_trans1 = np.fft.fftshift(C_trans1,axes=(0,2))
+    C_trans2 = dct(C_trans1,type=1,axis=1)
+    C_trans2[:,0,:] = C_trans2[:,0,:]/2
+    C_trans2[:,-1,:] = C_trans2[:,-1,:]/2
+    C_trans3 = np.concatenate([C_trans2[:, :0:-1, :], C_trans2[:, :1, :]*2, C_trans2[:, 1:, :]],axis=1)
+    C_trans4 = C_trans3.transpose(2,0,1) # x,y,z
+    return C_trans4
+
+def execute_nufft_plan(plan,C,ik,il,D):
+    # should return a cupy array, if on gpu.
+
+    # write to CPU.
+    C = tohost(C)
+    ik = tohost(ik)
+    il = tohost(il)
+    D = tohost(D)
+
+    Nx = len(ik)
+    Ny = len(il)
+    Nz = len(D)
+    ctrans = get_f_coefs(C)
+    ctrans_dx = ik[:,None,None]*ctrans
+    ctrans_dy = il[None,:,None]*ctrans
+    ctrans_dz = get_f_coefs(D@C) # this is inefficient and innaccurate way of getting z derivative, should change later.
+    modes = np.stack([ctrans, ctrans_dx, ctrans_dy, ctrans_dz])
+    print(modes.shape)
+    out = plan.execute(modes)/(Nx*Ny*2*(Nz-1))
+    val = np.array(out[0])
+    grad = np.array(out[1:])
+    return val,grad
+
 def get_Ch(
         Cp,
         surface_points,
         ik,il,Dcheb,
+        interp_type,
+
         nnv,Vinv,Gx,Gy,Gz,
+        nnv_eval,Vinv_eval,Gx_eval,Gy_eval,Gz_eval,
+        plan,plan_eval,
+
         shape_params,normals,
         MtMinvMt,
-        interior_mask,solve_method,
+        interior_mask,
         G_mat,
         boundary_type,D,wind_surface_values,
-        evaluate, M, M_eval, eval_pts, nnv_eval, Vinv_eval,Gx_eval,Gy_eval,Gz_eval,wind_eval_values,
+        evaluate, M, M_eval, eval_pts, wind_eval_values,
            ):
     # here, only calculate Ch on the exterior. Add Ch_int later.
     
     dim = (len(Cp),len(Cp[0]),len(Cp[0,0]))
     Ny,Nz,Nx = dim
 
-    interp_surface_values, interp_surface_grad = triquad_interp(Cp,nnv,Vinv,Gx,Gy,Gz)
+    if interp_type == 'polynomial':
+        interp_surface_values, interp_surface_grad = triquad_interp(Cp,nnv,Vinv,Gx,Gy,Gz)
+    elif interp_type == 'nufft':
+        interp_surface_values, interp_surface_grad = execute_nufft_plan(plan,Cp,ik,il,Dcheb)
     dCdx_interpolated = interp_surface_grad[:,0]
     dCdy_interpolated = interp_surface_grad[:,1]
     dCdz_interpolated = interp_surface_grad[:,2]
@@ -880,7 +945,10 @@ def get_Ch(
         print(f'||Ma - y||/||y||: {norm(M @ alpha - y)/norm(y)}')
         
         eval_normals = get_normal_arr(eval_pts, shape_params)
-        interp_eval_values, interp_eval_grad = triquad_interp(Cp,nnv_eval,Vinv_eval,Gx_eval,Gy_eval,Gz_eval)
+        if interp_type == 'polynomial':
+            interp_eval_values, interp_eval_grad = triquad_interp(Cp,nnv_eval,Vinv_eval,Gx_eval,Gy_eval,Gz_eval)
+        elif interp_type == 'nufft':
+            interp_eval_values, interp_eval_grad = execute_nufft_plan(plan_eval,Cp,ik,il,Dcheb)
         dCdx_interpolated_eval = interp_eval_grad[:,0]
         dCdy_interpolated_eval = interp_eval_grad[:,1]
         dCdz_interpolated_eval = interp_eval_grad[:,2]

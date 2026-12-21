@@ -71,10 +71,14 @@ class simulate:
     use_deriv_for_int,
     interior_extension_function,
     use_int,
-    surface_interp_type,
+
+    # interpolation to surface parameters
+    interp_type,
+    surface_interp_polynomial_order,
     solve_method,
     svd_thresh,
     max_dist_thresh,
+    nufft_eps,
 
     # boundary parameters
     boundary_threshold,
@@ -87,30 +91,10 @@ class simulate:
         pi = np.pi
         norm = np.linalg.norm
         
-        self.Nx = int(np.round(Lx / dx))
-        if self.Nx%2:
-            self.Nx = self.Nx+1
-        self.Ny = int(np.round(Ly / dx))
-        if self.Ny%2:
-            self.Ny = self.Ny+1
-        Lx = dx*self.Nx
-        Ly = dx*self.Ny
-        self.Nz = int(np.round(pi/(np.arcsin(2*dx/Lz))+1)) # this should make the ratio dx/dz close to 1 at the center.
-        self.xx = dx*np.arange(1,self.Nx+1)
-        self.yy = dx*np.arange(1,self.Ny+1)
-        Dcheb0,zz0 = cheb(self.Nz-1)
-        self.zz = Lz*0.5*(zz0+1)
-        self.Dcheb = Dcheb0 / (Lz*0.5)
-        self.Y,self.Z,self.X = np.meshgrid(self.yy,self.zz,self.xx, indexing='ij')
-        dim = np.shape(self.Y)
-        self.shape = dim
-        self.grid_pts = np.stack([self.X.ravel(), self.Y.ravel(), self.Z.ravel()], axis=1)
-        self.total_grid_pts = len(self.grid_pts)
-        self.Lx = Lx
-        self.Ly = Ly
-        self.Lz = Lz
+        self.get_grid_points(Lx,Ly,Lz,dx)
         
         if interpolate_wind_from_data:
+            print(f'number of cell centers: {len(wind_data_points)}')
             # truncate cell centers to save data
             print(f'number of cell centers: {len(wind_data_points)}')
             idxs = np.where(
@@ -465,16 +449,27 @@ class simulate:
                 self.dGdz_mat_surface = 0
             print(f'time to setup interior matrices: {time.time()-start}')
 
-            # prefactor mats for tri-quadratic interpolation
-            start = time.time()
-            exps = get_interp_exponents(surface_interp_type)
-            nterms = len(exps)
-            interp_nn_initial = 0
-            self.Vinv, self.Gx, self.Gy, self.Gz, self.interp_nn = get_interp_matrices(self.surface_points, self.nnv_coord_full, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
-            print(f'getting eval interp...')
-            self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval, self.interp_nn_eval = get_interp_matrices(self.eval_pts, self.nnv_coord_full_eval, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
-            self.nnv = self.nnv_full[:,:self.interp_nn,:]
-            self.nnv_eval = self.nnv_full_eval[:,:self.interp_nn_eval,:]
+            if interp_type == 'polynomial':
+                # prefactor mats for tri-quadratic interpolation
+                start = time.time()
+                exps = get_interp_exponents(surface_interp_polynomial_order)
+                nterms = len(exps)
+                interp_nn_initial = 0
+                self.Vinv, self.Gx, self.Gy, self.Gz, self.interp_nn = get_interp_matrices(self.surface_points, self.nnv_coord_full, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
+                print(f'getting eval interp...')
+                self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval, self.interp_nn_eval = get_interp_matrices(self.eval_pts, self.nnv_coord_full_eval, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
+                self.nnv = self.nnv_full[:,:self.interp_nn,:]
+                self.nnv_eval = self.nnv_full_eval[:,:self.interp_nn_eval,:]
+
+                self.plan = None
+                self.plan_eval = None
+
+            elif interp_type == 'nufft':
+                self.plan = get_plan(self.Nx,self.Ny,self.Nz,self.Lx,self.Ly,self.Lz,self.dx,self.dx,self.surface_points,eps=nufft_eps)
+                self.plan_eval = get_plan(self.Nx,self.Ny,self.Nz,self.Lx,self.Ly,self.Lz,self.dx,self.dx,self.eval_pts,eps=nufft_eps)
+
+                self.Vinv = 0; self.Gx = 0; self.Gy = 0; self.Gz = 0; self.interp_nn = 0; self.nnv = 0
+                self.Vinv_eval = 0; self.Gx_eval = 0; self.Gy_eval = 0; self.Gz_eval = 0; self.interp_nn_eval = 0; self.nnv_eval = 0
 
             print(f'time to get surface interpolation matrices: {time.time() - start}')
         else:
@@ -905,13 +900,18 @@ class simulate:
         C,
         self.surface_points,
         self.ik,self.il,self.Dcheb,
+        self.interp_type,
+        
         self.nnv,self.Vinv,self.Gx,self.Gy,self.Gz,
+        self.nnv_eval, self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval,
+        self.plan,self.plan_eval,
+
         self.shape_params,self.normals_conc,
         self.MtMinvMt,
-        self.interior_mask,self.solve_method,
+        self.interior_mask,
         self.G_mat,
         self.boundary_type,self.D,self.wind_surface_values,
-        self.evaluate, self.M, self.M_eval, self.eval_pts, self.nnv_eval, self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval, self.wind_eval_values,
+        self.evaluate, self.M, self.M_eval, self.eval_pts,  self.wind_eval_values,
         )
     
     def get_C_int_method(self,C):
@@ -1116,4 +1116,31 @@ class simulate:
             self.Ch_value_support_idxs = np.where(dists_grid<r2_value)[0]
             self.Ch_deriv_support_idxs = np.where(dists_grid<r2_deriv)[0]
 
-
+    def get_grid_points(self,Lx,Ly,Lz,dx):
+        Nx = int(np.round(Lx / dx))
+        if Nx%2:
+            Nx = Nx+1
+        Ny = int(np.round(Ly / dx))
+        if Ny%2:
+            Ny = Ny+1
+        Lx = dx*Nx
+        Ly = dx*Ny
+        Nz = int(np.round(pi/(np.arcsin(2*dx/Lz))+1)) # this should make the ratio dx/dz close to 1 at the center.
+        xx = dx*np.arange(1,Nx+1)
+        yy = dx*np.arange(1,Ny+1)
+        Dcheb0,zz0 = cheb(Nz-1)
+        zz = Lz*0.5*(zz0+1)
+        Dcheb = Dcheb0 / (Lz*0.5)
+        Y,Z,X = np.meshgrid(yy,zz,xx, indexing='ij')
+        grid_pts = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=1)
+        self.grid_pts = grid_pts
+        self.xx = xx
+        self.yy = yy
+        self.zz = zz
+        self.X = X
+        self.Y = Y
+        self.Z = Z
+        self.Dcheb = Dcheb
+        self.Lx = Lx
+        self.Ly = Ly
+        self.Lz = Lz

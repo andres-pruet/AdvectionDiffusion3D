@@ -80,10 +80,14 @@ rs_conc = shape_params[3]-0.8
 Nb_conc = 564
 Ns_conc_ratio = 3/6
 Ns_conc_int_ratio = 0 # should do nothing, if using axisymmetric.
-surface_interp_type = 2 # 1 = linear, 2 = quadratic, ...
+
+# interpolation to surface parameters
+interp_type = 'polynomial' # 'polynomial' or 'nufft'
+surface_interp_polynomial_order = 2 # 1 = linear, 2 = quadratic, ...
 solve_method = 'lsqr' # i don't remember what this was supposed to do
 svd_thresh = 1e-08
 max_dist_thresh = 4*dx
+nufft_eps = 1e-08
 
 # interior extension for homogeneous concentration solution
 sigma = None # this is for interior solution, not source spread
@@ -151,10 +155,14 @@ h = simulate(
     use_deriv_for_int,
     interior_extension_function,
     use_int,
-    surface_interp_type,
+
+    # interpolation to surface parameters
+    interp_type,
+    surface_interp_polynomial_order,
     solve_method,
     svd_thresh,
     max_dist_thresh,
+    nufft_eps,
 
     # boundary parameters
     boundary_threshold,

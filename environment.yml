@@ -16,4 +16,4 @@ dependencies:
   - pip
   - pip:
       - finufft       # CPU NUFFT
-      - cufinufft     # GPU NUFFT (needs an NVIDIA GPU + CUDA driver)
+      - cufinufft     # GPU NUFFT (this seems like at least a couple weeks worth of work to set up)
