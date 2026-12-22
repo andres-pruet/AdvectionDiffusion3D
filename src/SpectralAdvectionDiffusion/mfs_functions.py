@@ -17,6 +17,7 @@ if gpu:
             return wrapper
         return decorator
     tohost = np.asnumpy
+    import numpy # currently, numpy CPU version is forced for nufft stuff.
 else:
     print('not using gpu')
     import numpy as np
@@ -29,6 +30,7 @@ else:
     from scipy.spatial import KDTree
     from numba import njit
     tohost = lambda x: x
+    numpy = np
 import sys
 from scipy.fft import dct
 import finufft as fi
@@ -850,7 +852,7 @@ def get_plan(Nx,Ny,Nz,Lx,Ly,Lz,dx,dy,targs,eps=1e-08):
     # ty = targs[:,1]*2*pi/Ly
     tx = (targs[:,0]-dx)*2*pi/Lx # gotta subtract dx because our actual input points are shifted fwd by dx
     ty = (targs[:,1]-dy)*2*pi/Ly # gotta subtract dy because our actual input points are shifted fwd by dy
-    tz = np.arccos(2*(targs[:,2]/Lz)-1)
+    tz = numpy.arccos(2*(targs[:,2]/Lz)-1)
 
     # write to CPU:
     tx = tohost(tx)
@@ -860,14 +862,14 @@ def get_plan(Nx,Ny,Nz,Lx,Ly,Lz,dx,dy,targs,eps=1e-08):
     return plan
 
 def get_f_coefs(C):
-    C = np.array(C,dtype=complex)
-    C_trans1 = np.fft.fft2(C,axes=(0,2))
+    C = numpy.array(C,dtype=complex)
+    C_trans1 = numpy.fft.fft2(C,axes=(0,2))
     # reorder the frequencies to agree with finufft
-    C_trans1 = np.fft.fftshift(C_trans1,axes=(0,2))
+    C_trans1 = numpy.fft.fftshift(C_trans1,axes=(0,2))
     C_trans2 = dct(C_trans1,type=1,axis=1)
     C_trans2[:,0,:] = C_trans2[:,0,:]/2
     C_trans2[:,-1,:] = C_trans2[:,-1,:]/2
-    C_trans3 = np.concatenate([C_trans2[:, :0:-1, :], C_trans2[:, :1, :]*2, C_trans2[:, 1:, :]],axis=1)
+    C_trans3 = numpy.concatenate([C_trans2[:, :0:-1, :], C_trans2[:, :1, :]*2, C_trans2[:, 1:, :]],axis=1)
     C_trans4 = C_trans3.transpose(2,0,1) # x,y,z
     return C_trans4
 
@@ -880,6 +882,9 @@ def execute_nufft_plan(plan,C,ik,il,D):
     il = tohost(il)
     D = tohost(D)
 
+    ik = numpy.fft.fftshift(ik)
+    il = numpy.fft.fftshift(il)
+
     Nx = len(ik)
     Ny = len(il)
     Nz = len(D)
@@ -887,12 +892,11 @@ def execute_nufft_plan(plan,C,ik,il,D):
     ctrans_dx = ik[:,None,None]*ctrans
     ctrans_dy = il[None,:,None]*ctrans
     ctrans_dz = get_f_coefs(D@C) # this is inefficient and innaccurate way of getting z derivative, should change later.
-    modes = np.stack([ctrans, ctrans_dx, ctrans_dy, ctrans_dz])
-    print(modes.shape)
+    modes = numpy.stack([ctrans, ctrans_dx, ctrans_dy, ctrans_dz])
     out = plan.execute(modes)/(Nx*Ny*2*(Nz-1))
-    val = np.array(out[0])
-    grad = np.array(out[1:])
-    return val,grad
+    val = np.array(out[0]).T
+    grad = np.array(out[1:]).T
+    return val, grad
 
 def get_Ch(
         Cp,
@@ -920,6 +924,8 @@ def get_Ch(
         interp_surface_values, interp_surface_grad = triquad_interp(Cp,nnv,Vinv,Gx,Gy,Gz)
     elif interp_type == 'nufft':
         interp_surface_values, interp_surface_grad = execute_nufft_plan(plan,Cp,ik,il,Dcheb)
+
+
     dCdx_interpolated = interp_surface_grad[:,0]
     dCdy_interpolated = interp_surface_grad[:,1]
     dCdz_interpolated = interp_surface_grad[:,2]

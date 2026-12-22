@@ -225,11 +225,13 @@ def get_grad_dot_UC(Cp,alpha,dGdx,dGdy,dGdz,Ux,Uy,Uz,ik,il,Dcheb,interior_mask,o
     grad_dot_UC = grad_dot_UCp + grad_dot_UCh
     return grad_dot_UC
 
-def get_grad_dot_UCh_int_nonsymmetric(Ux,Uy,Uz,dGdx_int,dGdy_int,dGdz_int,alpha_int,interior_mask,dim):
+def get_grad_dot_UCh_int_nonsymmetric(Ux,Uy,Uz,dGdx_int,dGdy_int,dGdz_int,alpha_int,interior_mask):
+    dim = np.shape(Ux)
     grad_dot_UCh_int = Ux*((dGdx_int@alpha_int)*(interior_mask)).reshape(dim) + Uy*((dGdy_int@alpha_int)*(interior_mask)).reshape(dim) + Uz*((dGdz_int@alpha_int)*(interior_mask)).reshape(dim)
     return grad_dot_UCh_int
 
-def get_grad_dot_UCh_int_axisymmetric(Ux,Uy,Uz,dk1dx,dk2dx,dk1dy,dk2dy,dk1dz,dk2dz,alpha_int,interior_mask,dim):
+def get_grad_dot_UCh_int_axisymmetric(Ux,Uy,Uz,dk1dx,dk2dx,dk1dy,dk2dy,dk1dz,dk2dz,alpha_int,interior_mask):
+    dim = np.shape(Ux)
     c = alpha_int[:,0]
     d = alpha_int[:,1]
     grad_dot_UCh_int = Ux*((dk1dx@c + dk2dx@d)*(interior_mask)).reshape(dim) + Uy*((dk1dy@c + dk2dy@d)*(interior_mask)).reshape(dim) + Uz*((dk1dz@c + dk2dz@d)*(interior_mask)).reshape(dim)

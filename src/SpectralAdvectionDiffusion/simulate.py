@@ -112,26 +112,7 @@ class simulate:
         self.nsteps = int(np.round(stop_time/dt))
         self.dt = stop_time/self.nsteps # adjust dt to divide stop_time
 
-        kk = np.zeros(self.Nx)
-        for i in range(1,self.Nx//2):
-            kk[i]=i
-            kk[self.Nx-i]=-i
-        self.kk = 2*pi*kk / Lx
-        self.ik = 1j * self.kk
-
-        ll = np.zeros(self.Ny)
-        for i in range(1,self.Ny//2):
-            ll[i]=i
-            ll[self.Ny-i]=-i
-        self.ll = 2*pi*ll / Ly
-        self.il = 1j * self.ll
-
-        kk = np.concatenate([np.arange(self.Nx/2+1), np.arange(-self.Nx/2+1,0)])
-        kk = 2*pi*kk / Lx
-        self.ksq = kk**2
-        ll = np.concatenate([np.arange(self.Ny/2+1), np.arange(-self.Ny/2+1,0)])
-        ll = 2*pi*ll / Ly
-        self.lsq = ll**2
+        
 
         if D==0:
             print('D = 0')
@@ -245,8 +226,8 @@ class simulate:
         print(f'CFL condition (dt*umax/dx): {self.dt*self.Umax/dx}, Umax = {self.Umax}')
         u_amax = np.argmax(norm(np.stack([self.Ux.ravel(),self.Uy.ravel(),self.Uz.ravel()],axis=1),axis=1))
         u_pointmax = self.grid_pts[u_amax]
-        print(f'where Umax: x = {u_pointmax}, idx={u_amax}')
-        print(f'at Umax, Ux,Uy,Uz: {self.Ux.ravel()[u_amax]},{self.Uy.ravel()[u_amax]},{self.Uz.ravel()[u_amax]},')
+        # print(f'where Umax: x = {u_pointmax}, idx={u_amax}')
+        # print(f'at Umax, Ux,Uy,Uz: {self.Ux.ravel()[u_amax]},{self.Uy.ravel()[u_amax]},{self.Uz.ravel()[u_amax]},')
 
         # # plot surface/source points in 3d
         # fig = plt.figure()
@@ -471,6 +452,21 @@ class simulate:
                 self.Vinv = 0; self.Gx = 0; self.Gy = 0; self.Gz = 0; self.interp_nn = 0; self.nnv = 0
                 self.Vinv_eval = 0; self.Gx_eval = 0; self.Gy_eval = 0; self.Gz_eval = 0; self.interp_nn_eval = 0; self.nnv_eval = 0
 
+            elif interp_type == 'both':
+                # prefactor mats for tri-quadratic interpolation
+                start = time.time()
+                exps = get_interp_exponents(surface_interp_polynomial_order)
+                nterms = len(exps)
+                interp_nn_initial = 0
+                self.Vinv, self.Gx, self.Gy, self.Gz, self.interp_nn = get_interp_matrices(self.surface_points, self.nnv_coord_full, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
+                print(f'getting eval interp...')
+                self.Vinv_eval, self.Gx_eval, self.Gy_eval, self.Gz_eval, self.interp_nn_eval = get_interp_matrices(self.eval_pts, self.nnv_coord_full_eval, interp_nn_initial, exps, svd_thresh, max_dist_thresh)
+                self.nnv = self.nnv_full[:,:self.interp_nn,:]
+                self.nnv_eval = self.nnv_full_eval[:,:self.interp_nn_eval,:]
+
+                self.plan = get_plan(self.Nx,self.Ny,self.Nz,self.Lx,self.Ly,self.Lz,self.dx,self.dx,self.surface_points,eps=nufft_eps)
+                self.plan_eval = get_plan(self.Nx,self.Ny,self.Nz,self.Lx,self.Ly,self.Lz,self.dx,self.dx,self.eval_pts,eps=nufft_eps)
+
             print(f'time to get surface interpolation matrices: {time.time() - start}')
         else:
             self.dGdx,self.dGdy,self.dGdz,self.dGdx_int,self.dGdy_int,self.dGdz_int = np.zeros(6)
@@ -483,7 +479,6 @@ class simulate:
         self.gamma = gamma
         self.c = c
         self.D = D
-        self.dx = dx
         self.stop_time = stop_time
         self.nsteps_per_second = nsteps_per_second
         self.n_copies = n_copies
@@ -503,6 +498,7 @@ class simulate:
         self.boundary_type = boundary_type
         self.z0 = z0
         self.z_msr = z_msr
+        self.interp_type = interp_type
         
         # print(f'np.sqrt(alphasq): {np.sqrt(self.alphasq)}')
 
@@ -835,10 +831,10 @@ class simulate:
         # https://academicweb.nd.edu/~yzhang10/ETD-DG1-JSC2025.pdf (page 26)
         grad_dot_UC = get_grad_dot_UC(Cp,alpha,self.dGdx,self.dGdy,self.dGdz,Ux,Uy,Uz,self.ik,self.il,self.Dcheb,self.interior_mask,self.obstacle)
         if self.use_int == 'nonsymmetric':
-            grad_dot_UCh_int = get_grad_dot_UCh_int_nonsymmetric(Ux,Uy,Uz,self.dGdx_int,self.dGdy_int,self.dGdz_int,alpha_int,self.interior_mask,self.shape)
+            grad_dot_UCh_int = get_grad_dot_UCh_int_nonsymmetric(Ux,Uy,Uz,self.dGdx_int,self.dGdy_int,self.dGdz_int,alpha_int,self.interior_mask)
             grad_dot_UC = grad_dot_UC + grad_dot_UCh_int
         elif self.use_int == 'axisymmetric':
-            grad_dot_UCh_int = get_grad_dot_UCh_int_axisymmetric(Ux,Uy,Uz,self.dk1dx,self.dk2dx,self.dk1dy,self.dk2dy,self.dk1dz,self.dk2dz,alpha_int,self.interior_mask,self.shape)
+            grad_dot_UCh_int = get_grad_dot_UCh_int_axisymmetric(Ux,Uy,Uz,self.dk1dx,self.dk2dx,self.dk1dy,self.dk2dy,self.dk1dz,self.dk2dz,alpha_int,self.interior_mask)
             grad_dot_UC = grad_dot_UC + grad_dot_UCh_int
         rhs_a = get_rhs_a(C,grad_dot_UC,self.D,self.dt,Ux,Uy,Uz,self.Dcheb,self.ik,self.il,S)
         # print(f'||rhs_a||: {np.min(rhs_a)}')
@@ -1133,7 +1129,9 @@ class simulate:
         Dcheb = Dcheb0 / (Lz*0.5)
         Y,Z,X = np.meshgrid(yy,zz,xx, indexing='ij')
         grid_pts = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=1)
+        self.total_grid_pts = len(grid_pts)
         self.grid_pts = grid_pts
+        self.dx = dx
         self.xx = xx
         self.yy = yy
         self.zz = zz
@@ -1144,3 +1142,28 @@ class simulate:
         self.Lx = Lx
         self.Ly = Ly
         self.Lz = Lz
+        self.Nx = Nx
+        self.Ny = Ny
+        self.Nz = Nz
+        self.shape = np.shape(X)
+
+        kk = np.zeros(Nx)
+        for i in range(1,Nx//2):
+            kk[i]=i
+            kk[Nx-i]=-i
+        self.kk = 2*pi*kk / Lx
+        self.ik = 1j * self.kk
+
+        ll = np.zeros(Ny)
+        for i in range(1,Ny//2):
+            ll[i]=i
+            ll[Ny-i]=-i
+        self.ll = 2*pi*ll / Ly
+        self.il = 1j * self.ll
+
+        kk = np.concatenate([np.arange(Nx/2+1), np.arange(-Nx/2+1,0)])
+        kk = 2*pi*kk / Lx
+        self.ksq = kk**2
+        ll = np.concatenate([np.arange(Ny/2+1), np.arange(-Ny/2+1,0)])
+        ll = 2*pi*ll / Ly
+        self.lsq = ll**2

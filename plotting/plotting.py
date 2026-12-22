@@ -19,7 +19,7 @@ from mpl_toolkits.axes_grid1 import make_axes_locatable
 # In[ ]:
 
 ## parameters ##
-timestamp = '2026-12-13--17_49_49'
+timestamp = '2026-12-21--19_26_07'
 solution_types = ['C']
 interval = 200
 plots = 0
