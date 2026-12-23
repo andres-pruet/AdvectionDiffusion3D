@@ -67,13 +67,15 @@ z_msr = 2.4
 # parameters that control getting the CFD windfield data
 ## currently doesn't work if obstacle = false
 interpolate_wind_from_data = 0 # if this is 0, use potential flow
-wind_data_points_pathstr = 'C:/Users/sedox/OneDrive/Documents/silo_condensed/system/CellCenters1.csv'
-wind_data_values_pathstr = f'C:/Users/sedox/OneDrive/Documents/silo_condensed/{uinf[0]}/U'
-wind_data_points = pd.read_csv(wind_data_points_pathstr)
-wind_data_points = wind_data_points[['Result_0', 'Result_1', 'Result_2']].to_numpy()
-wind_data_points = np.array(wind_data_points) + np.array([shape_params[0], shape_params[1], shape_params[0]*0])
-wind_data_values = Ofpp.parse_internal_field(wind_data_values_pathstr)
-wind_data_values = np.array(wind_data_values)
+# wind_data_points_pathstr = 'C:/Users/sedox/OneDrive/Documents/silo_condensed/system/CellCenters1.csv'
+# wind_data_values_pathstr = f'C:/Users/sedox/OneDrive/Documents/silo_condensed/{uinf[0]}/U'
+# wind_data_points = pd.read_csv(wind_data_points_pathstr)
+# wind_data_points = wind_data_points[['Result_0', 'Result_1', 'Result_2']].to_numpy()
+# wind_data_points = np.array(wind_data_points) + np.array([shape_params[0], shape_params[1], shape_params[0]*0])
+# wind_data_values = Ofpp.parse_internal_field(wind_data_values_pathstr)
+# wind_data_values = np.array(wind_data_values)
+wind_data_points = 0
+wind_data_values = 0
 
 # concentration MFS parameters
 boundary_type = 'Neumann' # 'Neumann' or 'Robin'
@@ -83,7 +85,7 @@ Ns_conc_ratio = 3/6
 Ns_conc_int_ratio = 0 # should do nothing, if using axisymmetric.
 
 # interpolation to surface parameters
-interp_type = 'polynomial' # 'polynomial' or 'nufft'
+interp_type = 'nufft' # 'polynomial' or 'nufft'
 surface_interp_polynomial_order = 2 # 1 = linear, 2 = quadratic, ...
 solve_method = 'lsqr' # i don't remember what this was supposed to do
 svd_thresh = 1e-08
